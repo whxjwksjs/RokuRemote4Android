@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ANDROID_PROJECT_FILES, PROJECT_ROOT_NAME } from '../src/androidProject';
+import { ANDROID_PROJECT_FILES, PROJECT_ROOT_NAME } from '../src/androidProject/index.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'generated-android');
 let written = 0;
