@@ -1,0 +1,75 @@
+name: Build and publish Roku Remote
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-roku-remote-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package.json
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Type-check
+        run: npm run lint --if-present
+
+      - name: Build production site
+        run: npm run build
+
+      - name: Package build
+        run: |
+          test -d dist
+          cd dist
+          zip -r ../RokuRemote4Android-web.zip .
+          cd ..
+          sha256sum RokuRemote4Android-web.zip | tee RokuRemote4Android-web.zip.sha256
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RokuRemote4Android-web
+          path: |
+            RokuRemote4Android-web.zip
+            RokuRemote4Android-web.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish or update the main release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: main
+          name: Latest main build
+          body: |
+            Automatically built from the latest commit on the main branch.
+
+            Download the ZIP below. It contains the production web build.
+          files: |
+            RokuRemote4Android-web.zip
+            RokuRemote4Android-web.zip.sha256
+          make_latest: true
+          fail_on_unmatched_files: true
+          prerelease: false
