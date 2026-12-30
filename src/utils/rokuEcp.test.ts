@@ -19,8 +19,13 @@ import {
   filterLogs,
   formatDiagnosticsReport,
   formatDiagnosticsJson,
+  classifyRokuCommand,
+  resolveCommandTarget,
+  linkDisplayTv,
+  unlinkDisplayTv,
   DEFAULT_REMOTE_PREFERENCES,
   type EcpLogEntry,
+  type LinkedTvConfig,
   type RokuDevice,
 } from './rokuEcp';
 
@@ -217,3 +222,60 @@ test('formatDiagnosticsReport and formatDiagnosticsJson emit complete diagnostic
   assert.equal(parsed.activeDevice.displayName, 'Den TV');
   assert.equal(parsed.logs[0].level, 'ERROR');
 });
+
+test('classifyRokuCommand separates streaming controls from TV hardware keys', () => {
+  assert.equal(classifyRokuCommand('Power'), 'power');
+  assert.equal(classifyRokuCommand('PowerOff'), 'power');
+  assert.equal(classifyRokuCommand('VolumeUp'), 'volume');
+  assert.equal(classifyRokuCommand('VolumeMute'), 'volume');
+  assert.equal(classifyRokuCommand('InputHDMI2'), 'input');
+  assert.equal(classifyRokuCommand('Up'), 'playback_nav');
+  assert.equal(classifyRokuCommand('Home'), 'playback_nav');
+  assert.equal(classifyRokuCommand('Play'), 'playback_nav');
+});
+
+test('resolveCommandTarget routes Power/Volume/Input to linked Roku TV while keeping D-Pad on stick', () => {
+  const stick = sampleDevice({
+    id: 'STICK-1',
+    friendlyName: 'Office Roku Stick 4K',
+    ip: '192.168.1.114',
+    isTv: false,
+    linkedTv: null,
+  });
+
+  // Unlinked stick warns on TV hardware commands
+  const unlinkedPower = resolveCommandTarget(stick, 'Power');
+  assert.equal(unlinkedPower.role, 'roku_primary');
+  assert.ok(unlinkedPower.unlinkedWarning);
+
+  // Link to a Roku TV
+  const rokuTvLink: LinkedTvConfig = {
+    label: 'Living Room TV',
+    ip: '192.168.1.42',
+    port: 8060,
+    deviceId: 'TV-1',
+    stickHdmiPort: 1,
+    switchInputOnWake: true,
+  };
+  const linkedList = linkDisplayTv([stick], 'STICK-1', rokuTvLink);
+  const linkedStick = linkedList[0];
+
+  const navTarget = resolveCommandTarget(linkedStick, 'Right');
+  assert.equal(navTarget.role, 'roku_primary');
+  assert.equal(navTarget.url, 'http://192.168.1.114:8060/keypress/Right');
+
+  const tvPowerTarget = resolveCommandTarget(linkedStick, 'PowerOff');
+  assert.equal(tvPowerTarget.role, 'linked_tv');
+  assert.equal(tvPowerTarget.url, 'http://192.168.1.42:8060/keypress/PowerOff');
+  assert.equal(tvPowerTarget.unlinkedWarning, undefined);
+
+  const tvInputTarget = resolveCommandTarget(linkedStick, 'InputHDMI2');
+  assert.equal(tvInputTarget.role, 'linked_tv');
+  assert.equal(tvInputTarget.url, 'http://192.168.1.42:8060/keypress/InputHDMI2');
+
+  // Unlinking restores stick-only routing
+  const unlinkedAgain = unlinkDisplayTv(linkedList, 'STICK-1')[0];
+  assert.equal(unlinkedAgain.linkedTv, null);
+  assert.ok(resolveCommandTarget(unlinkedAgain, 'InputHDMI1').unlinkedWarning);
+});
+

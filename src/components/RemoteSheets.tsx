@@ -4,11 +4,13 @@ import {
   Check,
   CornerDownLeft,
   Delete,
+  Link2,
   Pencil,
   RefreshCw,
   Star,
   Trash2,
   Tv,
+  Unlink,
   X,
 } from 'lucide-react';
 import {
@@ -18,6 +20,7 @@ import {
   getDeviceDisplayName,
   isPrivateLanIp,
   validateIpv4,
+  type LinkedTvConfig,
   type RemotePreferences,
   type RokuDevice,
 } from '../utils/rokuEcp';
@@ -36,6 +39,7 @@ interface DeviceSwitcherOverlayProps {
   onDelete: (deviceId: string) => void;
   onTogglePreference: (key: keyof Pick<RemotePreferences, 'autoReconnect' | 'autoScanOnLaunch' | 'hapticsEnabled' | 'keepScreenAwake'>) => void;
   onAddManualIp: (ip: string, nickname?: string) => void;
+  onOpenLinkTv: (device: RokuDevice) => void;
   onClose: () => void;
 }
 
@@ -53,6 +57,7 @@ export function DeviceSwitcherOverlay({
   onDelete,
   onTogglePreference,
   onAddManualIp,
+  onOpenLinkTv,
   onClose,
 }: DeviceSwitcherOverlayProps) {
   const [manualIp, setManualIp] = useState('');
@@ -196,6 +201,19 @@ export function DeviceSwitcherOverlay({
                             </p>
                           </div>
                         </button>
+                        {!device.isTv && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenLinkTv(device)}
+                            aria-label={device.linkedTv ? `Manage linked TV for ${displayName}` : `Link display TV to ${displayName}`}
+                            title={device.linkedTv ? `Linked TV: ${device.linkedTv.label}` : 'Link Display TV (Power, Vol, Input)'}
+                            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-white/[0.06] ${
+                              device.linkedTv ? 'text-[#22C55E]' : 'text-[#64748B] hover:text-[#A78BFA]'
+                            }`}
+                          >
+                            <Link2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onSetDefault(device.id)}
@@ -508,6 +526,283 @@ export function InputSwitcherOverlay({
             );
           })}
         </ul>
+      </div>
+    </div>
+  );
+}
+
+interface LinkDisplayTvOverlayProps {
+  open: boolean;
+  primaryDevice: RokuDevice | null;
+  availableRokuTvs: RokuDevice[];
+  onSaveLink: (primaryDeviceId: string, config: LinkedTvConfig) => void;
+  onUnlink: (primaryDeviceId: string) => void;
+  onClose: () => void;
+}
+
+export function LinkDisplayTvOverlay({
+  open,
+  primaryDevice,
+  availableRokuTvs,
+  onSaveLink,
+  onUnlink,
+  onClose,
+}: LinkDisplayTvOverlayProps) {
+  const existing = primaryDevice?.linkedTv ?? null;
+  const [selectedRokuTvId, setSelectedRokuTvId] = useState<string>(
+    existing?.deviceId ?? availableRokuTvs[0]?.id ?? ''
+  );
+  const [manualLabel, setManualLabel] = useState('');
+  const [manualIp, setManualIp] = useState('');
+  const [useManual, setUseManual] = useState(false);
+  const [hdmiPort, setHdmiPort] = useState<number>(existing?.stickHdmiPort ?? 1);
+  const [switchOnWake, setSwitchOnWake] = useState<boolean>(existing?.switchInputOnWake ?? true);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const current = primaryDevice?.linkedTv ?? null;
+    const matchesDiscovered = current?.deviceId
+      ? availableRokuTvs.some((t) => t.id === current.deviceId)
+      : false;
+    setSelectedRokuTvId(current?.deviceId ?? availableRokuTvs[0]?.id ?? '');
+    setUseManual(Boolean(current && !matchesDiscovered) || availableRokuTvs.length === 0);
+    setManualLabel(current && !matchesDiscovered ? current.label : '');
+    setManualIp(current && !matchesDiscovered ? current.ip : '');
+    setHdmiPort(current?.stickHdmiPort ?? 1);
+    setSwitchOnWake(current?.switchInputOnWake ?? true);
+    setFormError(null);
+  }, [open, primaryDevice, availableRokuTvs]);
+
+  if (!open || !primaryDevice) return null;
+
+  const stickName = getDeviceDisplayName(primaryDevice);
+
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!useManual) {
+      const target = availableRokuTvs.find((t) => t.id === selectedRokuTvId);
+      if (!target) {
+        setFormError('Select a Roku TV from your Wi-Fi list, or enter its IP manually.');
+        return;
+      }
+      onSaveLink(primaryDevice.id, {
+        label: getDeviceDisplayName(target),
+        ip: target.ip,
+        port: target.port || 8060,
+        deviceId: target.id,
+        stickHdmiPort: hdmiPort,
+        switchInputOnWake: switchOnWake,
+      });
+      onClose();
+      return;
+    }
+
+    const cleanIp = manualIp.trim();
+    if (!validateIpv4(cleanIp) || !isPrivateLanIp(cleanIp)) {
+      setFormError('Enter a private LAN IPv4 (192.168.x.x, 10.x.x.x, or 172.16–31.x.x).');
+      return;
+    }
+    onSaveLink(primaryDevice.id, {
+      label: manualLabel.trim().slice(0, 36) || `Roku TV (${cleanIp})`,
+      ip: cleanIp,
+      port: 8060,
+      stickHdmiPort: hdmiPort,
+      switchInputOnWake: switchOnWake,
+    });
+    onClose();
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Link Roku TV for hybrid remote control"
+      className="absolute inset-0 z-30 flex flex-col justify-end bg-black/75 backdrop-blur-[2px]"
+    >
+      <div className="max-h-[92%] overflow-y-auto rounded-t-[24px] bg-[#141720] border-t border-white/10 p-4">
+        <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15" aria-hidden="true" />
+        <div className="flex items-center justify-between mb-1">
+          <div className="min-w-0">
+            <h3 className="text-[15px] font-semibold text-[#F1F3F7]">Link Roku TV</h3>
+            <p className="text-[11px] text-[#94A3B8] truncate">
+              Route Power, Volume &amp; Inputs for {stickName}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close link Roku TV"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#94A3B8] hover:bg-white/[0.06] hover:text-white"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <p className="mb-3 text-[11.5px] leading-relaxed text-[#94A3B8]">
+          D-Pad, playback, keyboard &amp; apps stay on your Roku stick. Hardware keys route to this Roku TV via ECP.
+        </p>
+
+        {/* Source selector: discovered Roku TVs vs manual IP */}
+        <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#0D1017] p-1 border border-white/[0.06] mb-3">
+          <button
+            type="button"
+            onClick={() => {
+              setUseManual(false);
+              setFormError(null);
+            }}
+            className={`h-8 rounded-lg text-[12px] font-medium transition-colors ${
+              !useManual ? 'bg-[#7C3AED] text-white' : 'text-[#94A3B8] hover:text-white'
+            }`}
+          >
+            Discovered TVs
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setUseManual(true);
+              setFormError(null);
+            }}
+            className={`h-8 rounded-lg text-[12px] font-medium transition-colors ${
+              useManual ? 'bg-[#7C3AED] text-white' : 'text-[#94A3B8] hover:text-white'
+            }`}
+          >
+            Enter TV IP
+          </button>
+        </div>
+
+        <form onSubmit={handleSave} className="space-y-3">
+          {!useManual ? (
+            <div className="space-y-1.5">
+              <p className="text-[11.5px] font-medium text-[#CBD5E1]">Choose a Roku TV on your Wi-Fi</p>
+              {availableRokuTvs.length === 0 ? (
+                <p className="rounded-xl bg-[#0D1017] border border-white/[0.06] p-3 text-[11.5px] text-[#94A3B8]">
+                  No Roku TVs discovered yet. Scan Wi-Fi or switch to Enter TV IP.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {availableRokuTvs.map((tv) => {
+                    const selected = selectedRokuTvId === tv.id;
+                    return (
+                      <button
+                        key={tv.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedRokuTvId(tv.id);
+                          setFormError(null);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left transition-colors ${
+                          selected
+                            ? 'bg-[#7C3AED]/15 border-[#7C3AED] text-white'
+                            : 'bg-[#0D1017] border-white/[0.06] text-[#CBD5E1] hover:border-white/[0.15]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-[12.5px] font-medium">{getDeviceDisplayName(tv)}</p>
+                          <p className="font-mono text-[10.5px] text-[#94A3B8] tabular-nums">{tv.ip}:8060</p>
+                        </div>
+                        {selected && <Check className="w-4 h-4 shrink-0 text-[#A78BFA]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <input
+                type="text"
+                value={manualLabel}
+                onChange={(e) => setManualLabel(e.target.value)}
+                placeholder="TV label (optional, e.g. Living Room TCL)"
+                aria-label="Linked Roku TV label"
+                className="h-9 w-full rounded-xl bg-[#0A0B0F] border border-white/[0.1] px-3 text-[12.5px] text-[#F1F3F7] placeholder:text-[#64748B]"
+              />
+              <input
+                type="text"
+                value={manualIp}
+                onChange={(e) => {
+                  setManualIp(e.target.value);
+                  setFormError(null);
+                }}
+                placeholder="Roku TV IP (e.g. 192.168.1.42)"
+                aria-label="Linked Roku TV IP address"
+                className="h-9 w-full rounded-xl bg-[#0A0B0F] border border-white/[0.1] px-3 font-mono text-[12.5px] text-[#F1F3F7] placeholder:text-[#64748B]"
+              />
+            </div>
+          )}
+
+          {/* HDMI Port where stick is plugged in */}
+          <div>
+            <p className="text-[11.5px] font-medium text-[#CBD5E1] mb-1.5">
+              HDMI port for {stickName}
+            </p>
+            <div className="grid grid-cols-4 gap-1.5">
+              {[1, 2, 3, 4].map((port) => (
+                <button
+                  key={port}
+                  type="button"
+                  onClick={() => setHdmiPort(port)}
+                  className={`h-8 rounded-lg border text-[12px] font-medium transition-colors ${
+                    hdmiPort === port
+                      ? 'bg-[#7C3AED] border-[#8B5CF6] text-white'
+                      : 'bg-[#0D1017] border-white/[0.08] text-[#CBD5E1] hover:bg-[#1D212C]'
+                  }`}
+                >
+                  HDMI {port}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 py-0.5">
+            <div className="min-w-0">
+              <p className="text-[12px] font-medium text-[#E2E8F0]">Auto-switch to HDMI {hdmiPort} on wake</p>
+              <p className="text-[10.5px] text-[#64748B]">Jump straight to your Roku stick input</p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={switchOnWake}
+              aria-label="Auto-switch to Roku HDMI port on wake"
+              onClick={() => setSwitchOnWake((v) => !v)}
+              className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+                switchOnWake ? 'bg-[#7C3AED]' : 'bg-[#252A38]'
+              }`}
+            >
+              <span
+                className={`block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                  switchOnWake ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                }`}
+              />
+            </button>
+          </div>
+
+          {formError && <p className="text-[11px] text-[#FCA5A5]">{formError}</p>}
+
+          <div className="flex items-center gap-2 pt-1">
+            {existing && (
+              <button
+                type="button"
+                onClick={() => {
+                  onUnlink(primaryDevice.id);
+                  onClose();
+                }}
+                aria-label="Unlink Roku TV"
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#1D212C] border border-white/[0.08] px-3 text-[12px] font-medium text-[#FCA5A5] hover:bg-[#252A38] whitespace-nowrap"
+              >
+                <Unlink className="w-3.5 h-3.5" />
+                Unlink
+              </button>
+            )}
+            <button
+              type="submit"
+              className="h-10 flex-1 rounded-xl bg-[#7C3AED] px-4 text-[13px] font-semibold text-white hover:bg-[#6D28D9]"
+            >
+              {existing ? 'Update link' : 'Save linked TV'}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

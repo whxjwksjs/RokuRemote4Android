@@ -8,6 +8,15 @@ export type RokuErrorKind =
 
 export type RokuDirectionKey = 'Up' | 'Down' | 'Left' | 'Right' | 'Select';
 
+export interface LinkedTvConfig {
+  label: string;
+  ip: string;
+  port: number;
+  deviceId?: string;
+  stickHdmiPort?: number;
+  switchInputOnWake?: boolean;
+}
+
 export interface RokuDevice {
   id: string;
   friendlyName: string;
@@ -29,6 +38,7 @@ export interface RokuDevice {
   volume?: number;
   muted?: boolean;
   isPlaying?: boolean;
+  linkedTv?: LinkedTvConfig | null;
 }
 
 export interface RemotePreferences {
@@ -286,6 +296,7 @@ export function upsertSavedDevice(devices: RokuDevice[], target: RokuDevice): Ro
             ...normalized,
             nickname: target.nickname ?? d.nickname,
             isDefault: target.isDefault ?? d.isDefault,
+            linkedTv: target.linkedTv !== undefined ? target.linkedTv : d.linkedTv,
             isSaved: true,
           }
         : d
@@ -356,6 +367,90 @@ export function pickInitialActiveDevice(devices: RokuDevice[]): RokuDevice | nul
     devices.find((d) => d.isSaved) ??
     devices[0] ??
     null
+  );
+}
+
+export type CommandDomain = 'power' | 'volume' | 'input' | 'playback_nav';
+
+export function classifyRokuCommand(key: string): CommandDomain {
+  if (key === 'Power' || key === 'PowerOff' || key === 'PowerOn') return 'power';
+  if (key === 'VolumeUp' || key === 'VolumeDown' || key === 'VolumeMute') return 'volume';
+  if (key.startsWith('Input')) return 'input';
+  return 'playback_nav';
+}
+
+export function isTvHardwareKey(key: string): boolean {
+  return classifyRokuCommand(key) !== 'playback_nav';
+}
+
+export interface ResolvedCommandTarget {
+  role: 'roku_primary' | 'linked_tv';
+  domain: CommandDomain;
+  label: string;
+  ip: string;
+  port: number;
+  url: string;
+  unlinkedWarning?: string;
+}
+
+export function resolveCommandTarget(
+  primary: RokuDevice,
+  key: string,
+  action: 'keypress' | 'keydown' | 'keyup' = 'keypress'
+): ResolvedCommandTarget {
+  const domain = classifyRokuCommand(key);
+  const linked = primary.linkedTv;
+  const shouldRouteToLinkedTv = !primary.isTv && Boolean(linked) && domain !== 'playback_nav';
+
+  if (shouldRouteToLinkedTv && linked) {
+    const tvPort = linked.port || 8060;
+    return {
+      role: 'linked_tv',
+      domain,
+      label: linked.label,
+      ip: linked.ip,
+      port: tvPort,
+      url: `http://${linked.ip}:${tvPort}/${action}/${key}`,
+    };
+  }
+
+  return {
+    role: 'roku_primary',
+    domain,
+    label: getDeviceDisplayName(primary),
+    ip: primary.ip,
+    port: primary.port,
+    url: `http://${primary.ip}:${primary.port}/${action}/${key}`,
+    unlinkedWarning:
+      !primary.isTv && !linked && domain !== 'playback_nav'
+        ? `${getDeviceDisplayName(primary)} is a streaming player with no linked Roku TV. Link a Roku TV to control Power, Volume, and Inputs.`
+        : undefined,
+  };
+}
+
+export function linkDisplayTv(
+  devices: RokuDevice[],
+  primaryDeviceId: string,
+  linkedTv: LinkedTvConfig
+): RokuDevice[] {
+  return devices.map((d) =>
+    d.id === primaryDeviceId
+      ? {
+          ...d,
+          linkedTv,
+        }
+      : d
+  );
+}
+
+export function unlinkDisplayTv(devices: RokuDevice[], primaryDeviceId: string): RokuDevice[] {
+  return devices.map((d) =>
+    d.id === primaryDeviceId
+      ? {
+          ...d,
+          linkedTv: null,
+        }
+      : d
   );
 }
 
@@ -541,14 +636,16 @@ export const INITIAL_DISCOVERED_DEVICES: RokuDevice[] = [
     port: 8060,
     isTv: false,
     softwareVersion: '13.1.4',
-    powerMode: 'Standby',
-    isSaved: false,
+    powerMode: 'PowerOn',
+    isSaved: true,
     isDefault: false,
+    lastConnectedAt: Date.now() - 18 * 60 * 1000,
     volume: 18,
-    muted: true,
-    isPlaying: false,
-    activeAppId: null,
-    activeInput: 'Home',
+    muted: false,
+    isPlaying: true,
+    activeAppId: '13',
+    activeInput: 'Prime Video',
+    linkedTv: null,
   },
 ];
 

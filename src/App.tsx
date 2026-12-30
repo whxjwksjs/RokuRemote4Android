@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Download,
   FileCode2,
+  Link2,
   Play,
   Pause,
   Volume2,
@@ -17,6 +18,7 @@ import {
   DeviceSwitcherOverlay,
   InputSwitcherOverlay,
   KeyboardOverlay,
+  LinkDisplayTvOverlay,
 } from './components/RemoteSheets';
 import { CodeExplorer } from './components/CodeExplorer';
 import { EcpConsole } from './components/EcpConsole';
@@ -28,12 +30,16 @@ import {
   formatLastConnected,
   getDeviceDisplayName,
   getReconnectDelayMs,
+  linkDisplayTv,
   pickInitialActiveDevice,
   removeSavedDevice,
   renameSavedDevice,
+  resolveCommandTarget,
   setDefaultSavedDevice,
+  unlinkDisplayTv,
   upsertSavedDevice,
   type EcpLogEntry,
+  type LinkedTvConfig,
   type RemotePreferences,
   type RokuApp,
   type RokuDevice,
@@ -85,6 +91,8 @@ export default function App() {
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [inputsOpen, setInputsOpen] = useState(false);
+  const [linkTvOpen, setLinkTvOpen] = useState(false);
+  const [linkTargetDeviceId, setLinkTargetDeviceId] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [isRefreshingApps, setIsRefreshingApps] = useState(false);
   const [errorKind, setErrorKind] = useState<RokuErrorKind | null>(null);
@@ -129,6 +137,9 @@ export default function App() {
 
   const activeDevice = devices.find((d) => d.id === activeDeviceId) ?? pickInitialActiveDevice(devices);
   const savedDevices = devices.filter((d) => d.isSaved);
+  const availableRokuTvs = devices.filter((d) => d.isTv);
+  const linkTargetDevice =
+    devices.find((d) => d.id === linkTargetDeviceId) ?? (activeDevice && !activeDevice.isTv ? activeDevice : null);
   const activeDisplayName = activeDevice ? getDeviceDisplayName(activeDevice) : 'No device selected';
 
   useEffect(() => {
@@ -172,24 +183,38 @@ export default function App() {
   const sendKey = useCallback(
     (key: string, action: 'keypress' | 'keydown' | 'keyup' = 'keypress') => {
       if (!activeDevice) return;
-      const url = `http://${activeDevice.ip}:8060/${action}/${key}`;
+      const target = resolveCommandTarget(activeDevice, key, action);
 
       if (errorKind === 'wifi_disconnected' || errorKind === 'unreachable_ip') {
         appendLog({
           method: 'POST',
-          url,
+          url: target.url,
           status: 'ERR',
           level: 'ERROR',
           latencyMs: errorKind === 'wifi_disconnected' ? 1 : 2500,
           summary:
             errorKind === 'wifi_disconnected'
               ? 'Blocked — phone is disconnected from Wi-Fi'
-              : `Connection timed out reaching ${activeDevice.ip}:8060`,
+              : `Connection timed out reaching ${target.ip}:${target.port}`,
           errorDetail:
             errorKind === 'wifi_disconnected'
               ? 'No active TRANSPORT_WIFI capability. Reconnect phone to the same subnet as Roku.'
               : 'SocketTimeoutException after 2500ms. Verify Roku Settings > System > Advanced > Control by mobile apps is Enabled.',
         });
+        return;
+      }
+
+      if (target.unlinkedWarning && (action === 'keypress' || action === 'keydown')) {
+        appendLog({
+          method: 'POST',
+          url: target.url,
+          status: 'SENT',
+          level: 'WARN',
+          latencyMs: 14,
+          summary: `Sent ${key} to unlinked player ${target.label}`,
+          errorDetail: target.unlinkedWarning,
+        });
+        showToast('Link a Roku TV for Power, Volume & Inputs');
         return;
       }
 
@@ -215,12 +240,17 @@ export default function App() {
         }
       }
 
+      const routeNote =
+        target.role === 'linked_tv'
+          ? `Routed ${key} → Linked Roku TV ${target.label}`
+          : `Dispatched ${action} ${key} to ${target.label}`;
+
       appendLog({
         method: 'POST',
-        url,
+        url: target.url,
         status: 200,
         latencyMs: 12 + Math.floor(Math.random() * 18),
-        summary: `Dispatched ${action} ${key} to ${getDeviceDisplayName(activeDevice)}`,
+        summary: routeNote,
       });
     },
     [activeDevice, appendLog, errorKind, showToast, tvSearchBuffer, updateActiveDevice]
@@ -294,7 +324,7 @@ export default function App() {
   // Desktop keyboard shortcuts when not typing in an input or modal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (section !== 'remote' || keyboardOpen || devicesOpen || inputsOpen) return;
+      if (section !== 'remote' || keyboardOpen || devicesOpen || inputsOpen || linkTvOpen) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         return;
@@ -320,7 +350,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [devicesOpen, inputsOpen, keyboardOpen, section, sendKey]);
+  }, [devicesOpen, inputsOpen, keyboardOpen, linkTvOpen, section, sendKey]);
 
   const handleKeyHoldStart = useCallback(
     (key: string) => {
@@ -362,18 +392,80 @@ export default function App() {
     if (!activeDevice) return;
     const currentlyOn = activeDevice.powerMode !== 'Standby';
     const nextPower = currentlyOn ? 'Standby' : 'PowerOn';
-    const key = activeDevice.isTv ? (currentlyOn ? 'PowerOff' : 'PowerOn') : 'Power';
+    const key = activeDevice.isTv || activeDevice.linkedTv ? (currentlyOn ? 'PowerOff' : 'PowerOn') : 'Power';
+    const target = resolveCommandTarget(activeDevice, key, 'keypress');
+
+    if (target.unlinkedWarning) {
+      appendLog({
+        method: 'POST',
+        url: target.url,
+        status: 'SENT',
+        level: 'WARN',
+        latencyMs: 16,
+        summary: `Power pressed on unlinked player ${target.label}`,
+        errorDetail: target.unlinkedWarning,
+      });
+      showToast('Link a Roku TV to power your screen on/off');
+      setLinkTargetDeviceId(activeDevice.id);
+      setLinkTvOpen(true);
+      return;
+    }
+
     updateActiveDevice((d) => ({ ...d, powerMode: nextPower }));
     setErrorKind(currentlyOn ? 'device_sleeping' : null);
     appendLog({
       method: 'POST',
-      url: `http://${activeDevice.ip}:8060/keypress/${key}`,
+      url: target.url,
       status: 200,
       latencyMs: 24,
-      summary: currentlyOn
-        ? `Put ${activeDevice.friendlyName} into standby`
-        : `Woke ${activeDevice.friendlyName}`,
+      summary:
+        target.role === 'linked_tv'
+          ? `${currentlyOn ? 'Turned off' : 'Woke'} Linked Roku TV ${target.label} for ${getDeviceDisplayName(activeDevice)}`
+          : currentlyOn
+          ? `Put ${getDeviceDisplayName(activeDevice)} into standby`
+          : `Woke ${getDeviceDisplayName(activeDevice)}`,
     });
+
+    // If waking a player with a linked Roku TV & auto-switch enabled, switch TV to the Roku's HDMI port
+    if (!currentlyOn && activeDevice.linkedTv?.switchInputOnWake && activeDevice.linkedTv.stickHdmiPort) {
+      const hdmiKey = `InputHDMI${activeDevice.linkedTv.stickHdmiPort}`;
+      const hdmiTarget = resolveCommandTarget(activeDevice, hdmiKey, 'keypress');
+      appendLog({
+        method: 'POST',
+        url: hdmiTarget.url,
+        status: 200,
+        latencyMs: 31,
+        summary: `Auto-switched ${activeDevice.linkedTv.label} to HDMI ${activeDevice.linkedTv.stickHdmiPort} for ${getDeviceDisplayName(activeDevice)}`,
+      });
+      showToast(`Woke ${activeDevice.linkedTv.label} → HDMI ${activeDevice.linkedTv.stickHdmiPort}`);
+    }
+  };
+
+  const handleSaveLinkedTv = (primaryDeviceId: string, config: LinkedTvConfig) => {
+    setDevices((prev) => linkDisplayTv(prev, primaryDeviceId, config));
+    const stick = devices.find((d) => d.id === primaryDeviceId);
+    const stickLabel = stick ? getDeviceDisplayName(stick) : 'Roku player';
+    appendLog({
+      method: 'SYS',
+      url: `hybrid://link/${primaryDeviceId}`,
+      status: 200,
+      latencyMs: 0,
+      summary: `Linked ${config.label} (${config.ip}) to ${stickLabel} for Power, Volume & HDMI ${config.stickHdmiPort ?? 1}`,
+    });
+    showToast(`Linked ${config.label}`);
+  };
+
+  const handleUnlinkDisplayTv = (primaryDeviceId: string) => {
+    const stick = devices.find((d) => d.id === primaryDeviceId);
+    setDevices((prev) => unlinkDisplayTv(prev, primaryDeviceId));
+    appendLog({
+      method: 'SYS',
+      url: `hybrid://unlink/${primaryDeviceId}`,
+      status: 200,
+      latencyMs: 0,
+      summary: `Unlinked display TV from ${stick ? getDeviceDisplayName(stick) : 'Roku player'}`,
+    });
+    showToast('Display TV unlinked');
   };
 
   const handleScanDevices = () => {
@@ -702,6 +794,12 @@ export default function App() {
                 onOpenDevices={() => setDevicesOpen(true)}
                 onOpenKeyboard={() => setKeyboardOpen(true)}
                 onOpenInputs={() => setInputsOpen(true)}
+                onOpenLinkTv={() => {
+                  if (activeDevice) {
+                    setLinkTargetDeviceId(activeDevice.id);
+                    setLinkTvOpen(true);
+                  }
+                }}
                 onLaunchApp={handleLaunchApp}
                 onRefreshApps={handleRefreshApps}
                 isRefreshingApps={isRefreshingApps}
@@ -721,6 +819,11 @@ export default function App() {
                   onDelete={handleDeleteDevice}
                   onTogglePreference={handleTogglePreference}
                   onAddManualIp={handleAddManualIp}
+                  onOpenLinkTv={(device) => {
+                    setDevicesOpen(false);
+                    setLinkTargetDeviceId(device.id);
+                    setLinkTvOpen(true);
+                  }}
                   onClose={() => setDevicesOpen(false)}
                 />
                 <KeyboardOverlay
@@ -733,6 +836,14 @@ export default function App() {
                   activeInput={activeDevice?.activeInput ?? null}
                   onSelect={handleSwitchInput}
                   onClose={() => setInputsOpen(false)}
+                />
+                <LinkDisplayTvOverlay
+                  open={linkTvOpen}
+                  primaryDevice={linkTargetDevice}
+                  availableRokuTvs={availableRokuTvs}
+                  onSaveLink={handleSaveLinkedTv}
+                  onUnlink={handleUnlinkDisplayTv}
+                  onClose={() => setLinkTvOpen(false)}
                 />
               </PhoneRemote>
             </div>
@@ -836,6 +947,37 @@ export default function App() {
                     </p>
                   </div>
                 </div>
+
+                {/* Hybrid Linked TV strip for Roku streaming sticks / players */}
+                {activeDevice && !activeDevice.isTv && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#0D1017] border border-white/[0.06] px-4 py-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Link2 className={`w-4 h-4 shrink-0 ${activeDevice.linkedTv ? 'text-[#22C55E]' : 'text-[#F59E0B]'}`} />
+                      <div className="min-w-0">
+                        <p className="text-[12px] font-medium text-[#E2E8F0] truncate">
+                          {activeDevice.linkedTv
+                            ? `Linked Roku TV: ${activeDevice.linkedTv.label}`
+                            : 'No Roku TV linked (Stick-only mode)'}
+                        </p>
+                        <p className="text-[11px] text-[#94A3B8] truncate">
+                          {activeDevice.linkedTv
+                            ? `Nav/Apps → ${activeDisplayName} · Power/Vol/Inputs → ${activeDevice.linkedTv.label}${activeDevice.linkedTv.stickHdmiPort ? ` (HDMI ${activeDevice.linkedTv.stickHdmiPort})` : ''}`
+                            : 'Link a Roku TV so Power, Volume & Input buttons work together.'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLinkTargetDeviceId(activeDevice.id);
+                        setLinkTvOpen(true);
+                      }}
+                      className="inline-flex h-8 shrink-0 items-center rounded-lg bg-[#1D212C] border border-white/[0.1] px-3 text-[12px] font-medium text-[#E2E8F0] hover:border-[#7C3AED] hover:text-white transition-colors whitespace-nowrap"
+                    >
+                      {activeDevice.linkedTv ? 'Edit Linked TV' : 'Link Roku TV'}
+                    </button>
+                  </div>
+                )}
 
                 {/* Error state simulator for QA */}
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-2">

@@ -11,6 +11,7 @@ import {
   Rewind,
   Home,
   Keyboard,
+  Link2,
   Move,
   Pause,
   Play,
@@ -57,6 +58,7 @@ interface PhoneRemoteProps {
   onOpenDevices: () => void;
   onOpenKeyboard: () => void;
   onOpenInputs: () => void;
+  onOpenLinkTv: () => void;
   onLaunchApp: (app: RokuApp) => void;
   onRefreshApps: () => void;
   isRefreshingApps: boolean;
@@ -84,6 +86,7 @@ export function PhoneRemote({
   onOpenDevices,
   onOpenKeyboard,
   onOpenInputs,
+  onOpenLinkTv,
   onLaunchApp,
   onRefreshApps,
   isRefreshingApps,
@@ -224,7 +227,11 @@ export function PhoneRemote({
                 <ChevronDown className="w-4 h-4 shrink-0 text-[#94A3B8]" />
               </div>
               <p className="font-mono text-[11px] text-[#94A3B8] tabular-nums truncate">
-                {activeDevice ? `${activeDevice.ip}:8060` : 'Tap to discover'}
+                {activeDevice
+                  ? activeDevice.linkedTv && !activeDevice.isTv
+                    ? `TV: ${activeDevice.linkedTv.label}`
+                    : `${activeDevice.ip}:8060`
+                  : 'Tap to discover'}
               </p>
             </div>
           </button>
@@ -235,7 +242,18 @@ export function PhoneRemote({
               triggerHapticFeedback(18);
               onPowerToggle();
             }}
-            aria-label={isPoweredOn ? 'Turn Roku off' : 'Turn Roku on'}
+            aria-label={
+              activeDevice?.linkedTv && !activeDevice.isTv
+                ? `Turn ${activeDevice.linkedTv.label} ${isPoweredOn ? 'off' : 'on'}`
+                : isPoweredOn
+                ? 'Turn Roku off'
+                : 'Turn Roku on'
+            }
+            title={
+              activeDevice?.linkedTv && !activeDevice.isTv
+                ? `Power via linked TV: ${activeDevice.linkedTv.label}`
+                : undefined
+            }
             className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full border transition-colors ${
               isPoweredOn
                 ? 'bg-[#1D212C] border-white/[0.08] text-[#EF4444] hover:bg-[#EF4444]/15'
@@ -283,14 +301,10 @@ export function PhoneRemote({
             </div>
           )}
 
-          {lastLaunchedToast && (
-            <div className="mb-3 rounded-xl bg-[#161922] border border-[#7C3AED]/30 px-3 py-2 text-[12px] text-[#E2E8F0] flex items-center justify-between">
-              <span className="truncate">{lastLaunchedToast}</span>
-            </div>
-          )}
+          {/* Toast rendered as absolute overlay near bottom nav so buttons never jump */}
 
           {activeTab === 'remote' ? (
-            <div className="flex flex-col items-center gap-4">
+            <div className={`flex flex-col items-center ${activeDevice && !activeDevice.isTv ? 'gap-3' : 'gap-4'}`}>
               {/* Top Nav Pair: Back & Home */}
               <div className="grid w-full grid-cols-2 gap-2.5">
                 <button
@@ -374,7 +388,7 @@ export function PhoneRemote({
                 </div>
               ) : (
                 <div
-                  className="relative flex h-[222px] w-[222px] items-center justify-center rounded-full bg-[#141720] border border-white/[0.08]"
+                  className="relative flex h-[212px] w-[212px] items-center justify-center rounded-full bg-[#141720] border border-white/[0.08]"
                   aria-label="Directional pad"
                 >
                   {/* Up */}
@@ -532,6 +546,31 @@ export function PhoneRemote({
                 </button>
               </div>
 
+              {/* Hybrid routing indicator for streaming sticks / players */}
+              {activeDevice && !activeDevice.isTv && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHapticFeedback(8, hapticsEnabled);
+                    onOpenLinkTv();
+                  }}
+                  aria-label="Configure linked display TV"
+                  className="flex w-full items-center justify-between gap-2 rounded-xl bg-[#12151D] border border-white/[0.06] px-3 py-1.5 text-[11px] hover:border-[#7C3AED]/50 transition-colors"
+                >
+                  <span className="flex items-center gap-1.5 min-w-0 truncate">
+                    <Link2 className={`w-3.5 h-3.5 shrink-0 ${activeDevice.linkedTv ? 'text-[#22C55E]' : 'text-[#F59E0B]'}`} />
+                    <span className="truncate text-[#CBD5E1]">
+                      {activeDevice.linkedTv
+                        ? `TV keys → ${activeDevice.linkedTv.label}${activeDevice.linkedTv.stickHdmiPort ? ` (HDMI ${activeDevice.linkedTv.stickHdmiPort})` : ''}`
+                        : 'Power & Inputs need a linked TV'}
+                    </span>
+                  </span>
+                  <span className="shrink-0 font-medium text-[#A78BFA]">
+                    {activeDevice.linkedTv ? 'Edit' : 'Link'}
+                  </span>
+                </button>
+              )}
+
               {/* Volume + TV Input Row */}
               <div className="grid w-full grid-cols-4 gap-2">
                 <button
@@ -652,6 +691,14 @@ export function PhoneRemote({
             </div>
           )}
         </div>
+
+        {lastLaunchedToast && (
+          <div className="pointer-events-none absolute left-4 right-4 bottom-[74px] z-20 flex justify-center">
+            <div className="max-w-full rounded-xl bg-[#161922]/95 border border-[#7C3AED]/45 px-3.5 py-2 text-[12px] font-medium text-[#F1F3F7] shadow-lg backdrop-blur-md truncate">
+              {lastLaunchedToast}
+            </div>
+          </div>
+        )}
 
         {/* Bottom NavigationBar matching Compose MainActivity */}
         <nav
