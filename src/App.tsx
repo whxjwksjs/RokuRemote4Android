@@ -21,10 +21,20 @@ import {
 import { CodeExplorer } from './components/CodeExplorer';
 import { EcpConsole } from './components/EcpConsole';
 import {
+  DEFAULT_REMOTE_PREFERENCES,
   INITIAL_DISCOVERED_DEVICES,
   SIMULATED_ROKU_APPS,
   formatEcpTimestamp,
+  formatLastConnected,
+  getDeviceDisplayName,
+  getReconnectDelayMs,
+  pickInitialActiveDevice,
+  removeSavedDevice,
+  renameSavedDevice,
+  setDefaultSavedDevice,
+  upsertSavedDevice,
   type EcpLogEntry,
+  type RemotePreferences,
   type RokuApp,
   type RokuDevice,
   type RokuErrorKind,
@@ -32,6 +42,7 @@ import {
 import { buildZipArchive, downloadZipBytes } from './utils/zipBuilder';
 
 const STORAGE_KEY = 'rokucompose_saved_devices_v1';
+const PREFS_STORAGE_KEY = 'rokucompose_preferences_v1';
 
 type WorkspaceSection = 'remote' | 'code' | 'console';
 
@@ -48,12 +59,27 @@ function loadInitialDevices(): RokuDevice[] {
   return INITIAL_DISCOVERED_DEVICES;
 }
 
+function loadInitialPreferences(): RemotePreferences {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<RemotePreferences>;
+      return { ...DEFAULT_REMOTE_PREFERENCES, ...parsed };
+    }
+  } catch {
+    // Fallback to defaults
+  }
+  return DEFAULT_REMOTE_PREFERENCES;
+}
+
 export default function App() {
   const [section, setSection] = useState<WorkspaceSection>('remote');
   const [devices, setDevices] = useState<RokuDevice[]>(loadInitialDevices);
-  const [activeDeviceId, setActiveDeviceId] = useState<string>(
-    () => loadInitialDevices()[0]?.id ?? INITIAL_DISCOVERED_DEVICES[0].id
-  );
+  const [preferences, setPreferences] = useState<RemotePreferences>(loadInitialPreferences);
+  const [activeDeviceId, setActiveDeviceId] = useState<string>(() => {
+    const loaded = loadInitialDevices();
+    return pickInitialActiveDevice(loaded)?.id ?? INITIAL_DISCOVERED_DEVICES[0].id;
+  });
   const [phoneTab, setPhoneTab] = useState<'remote' | 'apps'>('remote');
   const [touchpadMode, setTouchpadMode] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
@@ -62,6 +88,8 @@ export default function App() {
   const [isScanning, setIsScanning] = useState(false);
   const [isRefreshingApps, setIsRefreshingApps] = useState(false);
   const [errorKind, setErrorKind] = useState<RokuErrorKind | null>(null);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [removedUndo, setRemovedUndo] = useState<{ device: RokuDevice; previousList: RokuDevice[] } | null>(null);
   const [lastLaunchedToast, setLastLaunchedToast] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState(
     'app/src/main/java/com/rokucompose/remote/data/network/RokuEcpClient.kt'
@@ -96,8 +124,12 @@ export default function App() {
   const holdTimeoutRef = useRef<number | null>(null);
   const holdIntervalRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
 
-  const activeDevice = devices.find((d) => d.id === activeDeviceId) ?? devices[0] ?? null;
+  const activeDevice = devices.find((d) => d.id === activeDeviceId) ?? pickInitialActiveDevice(devices);
+  const savedDevices = devices.filter((d) => d.isSaved);
+  const activeDisplayName = activeDevice ? getDeviceDisplayName(activeDevice) : 'No device selected';
 
   useEffect(() => {
     try {
@@ -106,6 +138,14 @@ export default function App() {
       // Ignore quota failures
     }
   }, [devices]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(preferences));
+    } catch {
+      // Ignore quota failures
+    }
+  }, [preferences]);
 
   const appendLog = useCallback((entry: Omit<EcpLogEntry, 'id' | 'timestamp'>) => {
     const newEntry: EcpLogEntry = {
@@ -139,11 +179,16 @@ export default function App() {
           method: 'POST',
           url,
           status: 'ERR',
+          level: 'ERROR',
           latencyMs: errorKind === 'wifi_disconnected' ? 1 : 2500,
           summary:
             errorKind === 'wifi_disconnected'
               ? 'Blocked — phone is disconnected from Wi-Fi'
               : `Connection timed out reaching ${activeDevice.ip}:8060`,
+          errorDetail:
+            errorKind === 'wifi_disconnected'
+              ? 'No active TRANSPORT_WIFI capability. Reconnect phone to the same subnet as Roku.'
+              : 'SocketTimeoutException after 2500ms. Verify Roku Settings > System > Advanced > Control by mobile apps is Enabled.',
         });
         return;
       }
@@ -175,11 +220,107 @@ export default function App() {
         url,
         status: 200,
         latencyMs: 12 + Math.floor(Math.random() * 18),
-        summary: `Dispatched ${action} ${key} to ${activeDevice.friendlyName}`,
+        summary: `Dispatched ${action} ${key} to ${getDeviceDisplayName(activeDevice)}`,
       });
     },
     [activeDevice, appendLog, errorKind, showToast, tvSearchBuffer, updateActiveDevice]
   );
+
+  // Auto-reconnect loop with capped exponential backoff
+  const cancelAutoReconnect = useCallback(() => {
+    if (reconnectTimerRef.current) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    setReconnectAttempt(0);
+  }, []);
+
+  useEffect(() => {
+    const shouldReconnect =
+      preferences.autoReconnect &&
+      activeDevice !== null &&
+      (errorKind === 'wifi_disconnected' || errorKind === 'unreachable_ip');
+
+    if (!shouldReconnect) {
+      cancelAutoReconnect();
+      return;
+    }
+
+    if (reconnectAttempt >= preferences.maxReconnectAttempts) {
+      return;
+    }
+
+    const nextAttempt = reconnectAttempt + 1;
+    const delay = getReconnectDelayMs(nextAttempt);
+    setReconnectAttempt(nextAttempt);
+
+    reconnectTimerRef.current = window.setTimeout(() => {
+      if (!activeDevice) return;
+      appendLog({
+        method: 'GET',
+        url: `http://${activeDevice.ip}:8060/query/device-info`,
+        status: nextAttempt >= 2 ? 200 : 'ERR',
+        level: nextAttempt >= 2 ? 'INFO' : 'WARN',
+        latencyMs: nextAttempt >= 2 ? 29 : delay,
+        summary:
+          nextAttempt >= 2
+            ? `Auto-reconnected to ${getDeviceDisplayName(activeDevice)} on attempt ${nextAttempt}`
+            : `Auto-reconnect attempt ${nextAttempt} failed — retrying in ${Math.round(getReconnectDelayMs(nextAttempt + 1) / 1000)}s`,
+        errorDetail:
+          nextAttempt >= 2
+            ? undefined
+            : `ConnectException reaching ${activeDevice.ip}:8060 during exponential backoff retry #${nextAttempt}.`,
+      });
+      if (nextAttempt >= 2) {
+        setErrorKind(null);
+        setReconnectAttempt(0);
+        setDevices((prev) =>
+          prev.map((d) =>
+            d.id === activeDevice.id ? { ...d, powerMode: 'PowerOn', lastConnectedAt: Date.now() } : d
+          )
+        );
+        showToast(`Reconnected to ${getDeviceDisplayName(activeDevice)}`);
+      }
+    }, delay);
+
+    return () => {
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    };
+  }, [activeDevice, appendLog, cancelAutoReconnect, errorKind, preferences.autoReconnect, preferences.maxReconnectAttempts, reconnectAttempt, showToast]);
+
+  // Desktop keyboard shortcuts when not typing in an input or modal
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (section !== 'remote' || keyboardOpen || devicesOpen || inputsOpen) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const keyMap: Record<string, string> = {
+        ArrowUp: 'Up',
+        ArrowDown: 'Down',
+        ArrowLeft: 'Left',
+        ArrowRight: 'Right',
+        Enter: 'Select',
+        Escape: 'Back',
+        ' ': 'Play',
+        m: 'VolumeMute',
+        M: 'VolumeMute',
+        h: 'Home',
+        H: 'Home',
+      };
+      const ecpKey = keyMap[e.key];
+      if (ecpKey) {
+        e.preventDefault();
+        sendKey(ecpKey, 'keypress');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [devicesOpen, inputsOpen, keyboardOpen, section, sendKey]);
 
   const handleKeyHoldStart = useCallback(
     (key: string) => {
@@ -258,32 +399,95 @@ export default function App() {
   };
 
   const handleSelectDevice = (device: RokuDevice) => {
+    cancelAutoReconnect();
     setActiveDeviceId(device.id);
+    setDevices((prev) =>
+      prev.map((d) => (d.id === device.id ? { ...d, lastConnectedAt: Date.now() } : d))
+    );
     setDevicesOpen(false);
     setErrorKind(device.powerMode === 'Standby' ? 'device_sleeping' : null);
+    const label = getDeviceDisplayName(device);
     appendLog({
       method: 'GET',
       url: `http://${device.ip}:8060/query/device-info`,
       status: 200,
       latencyMs: 22,
-      summary: `Switched active device to ${device.friendlyName}`,
+      summary: `Switched active device to ${label}`,
     });
-    showToast(`Connected to ${device.friendlyName}`);
+    showToast(`Connected to ${label}`);
+  };
+
+  const handleSaveDevice = (device: RokuDevice) => {
+    setDevices((prev) => upsertSavedDevice(prev, device));
+    showToast(`Saved ${getDeviceDisplayName(device)}`);
+  };
+
+  const handleRenameDevice = (deviceId: string, nickname: string) => {
+    setDevices((prev) => renameSavedDevice(prev, deviceId, nickname));
+    const trimmed = nickname.trim();
+    showToast(trimmed ? `Renamed to "${trimmed}"` : 'Reset to factory name');
+  };
+
+  const handleSetDefaultDevice = (deviceId: string) => {
+    setDevices((prev) => setDefaultSavedDevice(prev, deviceId));
+    const target = devices.find((d) => d.id === deviceId);
+    if (target) {
+      showToast(`${getDeviceDisplayName(target)} set as default`);
+    }
   };
 
   const handleDeleteDevice = (deviceId: string) => {
-    setDevices((prev) => prev.filter((d) => d.id !== deviceId));
+    const target = devices.find((d) => d.id === deviceId);
+    if (!target) return;
+    const previousList = devices;
+    const nextList = removeSavedDevice(devices, deviceId);
+    setDevices(nextList);
+    if (activeDeviceId === deviceId) {
+      const nextActive = pickInitialActiveDevice(nextList);
+      if (nextActive) setActiveDeviceId(nextActive.id);
+    }
+    setRemovedUndo({ device: target, previousList });
+    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
+    undoTimerRef.current = window.setTimeout(() => setRemovedUndo(null), 5000);
   };
 
-  const handleAddManualIp = (ip: string) => {
+  const handleUndoDelete = () => {
+    if (!removedUndo) return;
+    setDevices(removedUndo.previousList);
+    setRemovedUndo(null);
+    if (undoTimerRef.current) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    showToast(`Restored ${getDeviceDisplayName(removedUndo.device)}`);
+  };
+
+  const handleTogglePreference = (
+    key: keyof Pick<RemotePreferences, 'autoReconnect' | 'autoScanOnLaunch' | 'hapticsEnabled' | 'keepScreenAwake'>
+  ) => {
+    setPreferences((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      if (key === 'autoReconnect' && !next.autoReconnect) {
+        cancelAutoReconnect();
+      }
+      return next;
+    });
+  };
+
+  const handleAddManualIp = (ip: string, nickname?: string) => {
     const existing = devices.find((d) => d.ip === ip);
     if (existing) {
-      handleSelectDevice(existing);
+      const updated = nickname
+        ? renameSavedDevice(upsertSavedDevice(devices, existing), existing.id, nickname)
+        : upsertSavedDevice(devices, existing);
+      setDevices(updated);
+      handleSelectDevice(updated.find((d) => d.id === existing.id) ?? existing);
       return;
     }
     const newDevice: RokuDevice = {
       id: `manual-${ip}`,
       friendlyName: `Roku (${ip})`,
+      nickname,
       modelName: 'Roku Streaming Device',
       modelNumber: 'MANUAL',
       serialNumber: `MAN-${ip.replace(/\./g, '')}`,
@@ -294,24 +498,26 @@ export default function App() {
       powerMode: 'PowerOn',
       isSaved: true,
       isManual: true,
+      lastConnectedAt: Date.now(),
       volume: 25,
       muted: false,
       isPlaying: false,
       activeAppId: null,
       activeInput: 'Home',
     };
-    setDevices((prev) => [newDevice, ...prev]);
+    setDevices((prev) => upsertSavedDevice(prev, newDevice));
     setActiveDeviceId(newDevice.id);
     setDevicesOpen(false);
     setErrorKind(null);
+    const label = getDeviceDisplayName(newDevice);
     appendLog({
       method: 'GET',
       url: `http://${ip}:8060/query/device-info`,
       status: 200,
       latencyMs: 39,
-      summary: `Added manual LAN device ${ip} and persisted to DataStore`,
+      summary: `Added manual LAN device ${label} (${ip}) and saved to DataStore`,
     });
-    showToast(`Saved ${ip}`);
+    showToast(`Saved ${label}`);
   };
 
   const handleLaunchApp = (app: RokuApp) => {
@@ -459,6 +665,19 @@ export default function App() {
           </div>
         )}
 
+        {removedUndo && (
+          <div className="mb-5 flex items-center justify-between gap-3 rounded-xl bg-[#12151D] border border-white/[0.1] px-4 py-2.5 text-[13px] text-[#E2E8F0]">
+            <span>Removed <strong>{getDeviceDisplayName(removedUndo.device)}</strong> from saved devices.</span>
+            <button
+              type="button"
+              onClick={handleUndoDelete}
+              className="rounded-lg bg-[#7C3AED] px-3 py-1 text-[12px] font-semibold text-white hover:bg-[#6D28D9] whitespace-nowrap shrink-0"
+            >
+              Undo
+            </button>
+          </div>
+        )}
+
         {section === 'remote' && (
           <div className="grid grid-cols-1 lg:grid-cols-[400px_1fr] gap-8 items-start">
             {/* Left focal anchor: Interactive Android Compose Remote */}
@@ -470,7 +689,11 @@ export default function App() {
                 onTabChange={setPhoneTab}
                 touchpadMode={touchpadMode}
                 onToggleTouchpad={() => setTouchpadMode((v) => !v)}
+                hapticsEnabled={preferences.hapticsEnabled}
                 errorKind={errorKind}
+                reconnectAttempt={reconnectAttempt}
+                maxReconnectAttempts={preferences.maxReconnectAttempts}
+                onCancelReconnect={cancelAutoReconnect}
                 onRetry={handleRetryConnection}
                 onKeyPress={(key) => sendKey(key, 'keypress')}
                 onKeyHoldStart={handleKeyHoldStart}
@@ -489,9 +712,14 @@ export default function App() {
                   devices={devices}
                   activeDeviceId={activeDevice?.id ?? null}
                   isScanning={isScanning}
+                  preferences={preferences}
                   onScan={handleScanDevices}
                   onSelect={handleSelectDevice}
+                  onSaveDevice={handleSaveDevice}
+                  onRename={handleRenameDevice}
+                  onSetDefault={handleSetDefaultDevice}
                   onDelete={handleDeleteDevice}
+                  onTogglePreference={handleTogglePreference}
                   onAddManualIp={handleAddManualIp}
                   onClose={() => setDevicesOpen(false)}
                 />
@@ -527,9 +755,13 @@ export default function App() {
               <div className="rounded-2xl bg-[#12151D] border border-white/[0.08] p-5">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
-                    <p className="text-[12px] text-[#94A3B8]">Simulated target device</p>
+                    <p className="text-[12px] text-[#94A3B8]">
+                      Simulated target device
+                      {activeDevice?.lastConnectedAt ? ` · ${formatLastConnected(activeDevice.lastConnectedAt)}` : ''}
+                      {activeDevice?.isDefault ? ' · Default' : ''}
+                    </p>
                     <h2 className="mt-0.5 text-[18px] font-semibold text-[#F1F3F7]">
-                      {activeDevice?.friendlyName ?? 'No device selected'}
+                      {activeDisplayName}
                     </h2>
                     <p className="mt-0.5 font-mono text-[12px] text-[#94A3B8] tabular-nums">
                       {activeDevice
@@ -557,6 +789,37 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Quick-switch saved devices strip */}
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  {savedDevices.map((d) => {
+                    const active = d.id === activeDevice?.id;
+                    return (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => handleSelectDevice(d)}
+                        className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-[#7C3AED] border-[#8B5CF6] text-white'
+                            : 'bg-[#1D212C] border-white/[0.06] text-[#CBD5E1] hover:bg-[#252A38]'
+                        }`}
+                      >
+                        <span>{getDeviceDisplayName(d)}</span>
+                        {d.isDefault && !active && (
+                          <span className="text-[10px] text-[#F59E0B]">★</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setDevicesOpen(true)}
+                    className="inline-flex h-8 items-center rounded-lg border border-dashed border-white/[0.18] px-2.5 text-[12px] font-medium text-[#A78BFA] hover:border-[#7C3AED] hover:text-white transition-colors whitespace-nowrap"
+                  >
+                    + Manage / Rename
+                  </button>
+                </div>
+
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#0D1017] border border-white/[0.06] px-4 py-3">
                   <div>
                     <p className="text-[11px] text-[#64748B]">Active input / channel</p>
@@ -575,38 +838,87 @@ export default function App() {
                 </div>
 
                 {/* Error state simulator for QA */}
-                <div className="mt-4 flex flex-wrap items-center gap-2">
-                  <span className="text-[12px] text-[#94A3B8] mr-1">Test error state:</span>
-                  {(
-                    [
-                      { id: null, label: 'Connected', icon: null },
-                      { id: 'wifi_disconnected', label: 'Wi-Fi Lost', icon: <WifiOff className="w-3.5 h-3.5" /> },
-                      { id: 'device_sleeping', label: 'Standby', icon: <Moon className="w-3.5 h-3.5" /> },
-                      { id: 'unreachable_ip', label: 'Unreachable', icon: <AlertTriangle className="w-3.5 h-3.5" /> },
-                    ] as const
-                  ).map((item) => {
-                    const active = errorKind === item.id;
-                    return (
-                      <button
-                        key={item.label}
-                        type="button"
-                        onClick={() => setErrorKind(item.id)}
-                        className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
-                          active
-                            ? 'bg-[#7C3AED] border-[#8B5CF6] text-white'
-                            : 'bg-[#1D212C] border-white/[0.06] text-[#CBD5E1] hover:bg-[#252A38]'
-                        }`}
-                      >
-                        {item.icon}
-                        {item.label}
-                      </button>
-                    );
-                  })}
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[12px] text-[#94A3B8] mr-1">Test error state:</span>
+                    {(
+                      [
+                        { id: null, label: 'Connected', icon: null },
+                        { id: 'wifi_disconnected', label: 'Wi-Fi Lost', icon: <WifiOff className="w-3.5 h-3.5" /> },
+                        { id: 'device_sleeping', label: 'Standby', icon: <Moon className="w-3.5 h-3.5" /> },
+                        { id: 'unreachable_ip', label: 'Unreachable', icon: <AlertTriangle className="w-3.5 h-3.5" /> },
+                      ] as const
+                    ).map((item) => {
+                      const active = errorKind === item.id;
+                      return (
+                        <button
+                          key={item.label}
+                          type="button"
+                          onClick={() => {
+                            setErrorKind(item.id);
+                            if (item.id === 'wifi_disconnected') {
+                              appendLog({
+                                method: 'SYS',
+                                url: 'wifi://network-callback/onLost',
+                                status: 'ERR',
+                                level: 'ERROR',
+                                latencyMs: 0,
+                                summary: 'Wi-Fi connection lost on local interface',
+                                errorDetail: 'ConnectivityManager reported no active TRANSPORT_WIFI network.',
+                              });
+                            } else if (item.id === 'device_sleeping') {
+                              appendLog({
+                                method: 'SYS',
+                                url: `http://${activeDevice?.ip ?? '0.0.0.0'}:8060/query/device-info`,
+                                status: 'SENT',
+                                level: 'WARN',
+                                latencyMs: 18,
+                                summary: `${activeDisplayName} reported power-mode=Standby`,
+                                errorDetail: 'Wake device via POST /keypress/PowerOn or physical remote.',
+                              });
+                            } else if (item.id === 'unreachable_ip') {
+                              appendLog({
+                                method: 'GET',
+                                url: `http://${activeDevice?.ip ?? '0.0.0.0'}:8060/query/device-info`,
+                                status: 'ERR',
+                                level: 'ERROR',
+                                latencyMs: 2500,
+                                summary: `Host ${activeDevice?.ip ?? '0.0.0.0'}:8060 unreachable`,
+                                errorDetail: 'NoRouteToHostException — confirm phone and Roku are on the same LAN subnet and port 8060 is open.',
+                              });
+                            }
+                          }}
+                          className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-[#7C3AED] border-[#8B5CF6] text-white'
+                              : 'bg-[#1D212C] border-white/[0.06] text-[#CBD5E1] hover:bg-[#252A38]'
+                          }`}
+                        >
+                          {item.icon}
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] text-[#64748B]">
+                    Keys: Arrows · Enter · Space · M · H
+                  </p>
                 </div>
               </div>
 
               {/* Compact live ECP wire log */}
-              <EcpConsole logs={logs} onClear={() => setLogs([])} compact />
+              <EcpConsole
+                logs={logs}
+                onClear={() => setLogs([])}
+                diagnosticsContext={{
+                  activeDevice,
+                  savedCount: savedDevices.length,
+                  totalDiscoveredCount: devices.length,
+                  preferences,
+                  activeErrorKind: errorKind,
+                }}
+                compact
+              />
 
               {/* Quick jump to key Kotlin files */}
               <div className="rounded-2xl bg-[#12151D] border border-white/[0.08] p-4">
@@ -684,13 +996,23 @@ export default function App() {
           <div className="space-y-6">
             <div>
               <h1 className="text-[24px] font-bold tracking-tight text-[#F1F3F7]">
-                Roku ECP Protocol Console
+                Diagnostics &amp; ECP Protocol Console
               </h1>
               <p className="mt-1 text-[14px] text-[#94A3B8]">
-                Inspect every simulated SSDP discovery broadcast and HTTP ECP request generated by the remote controls.
+                Filter HTTP, SSDP, and error diagnostics, then copy or export the full report as TXT or JSON.
               </p>
             </div>
-            <EcpConsole logs={logs} onClear={() => setLogs([])} />
+            <EcpConsole
+              logs={logs}
+              onClear={() => setLogs([])}
+              diagnosticsContext={{
+                activeDevice,
+                savedCount: savedDevices.length,
+                totalDiscoveredCount: devices.length,
+                preferences,
+                activeErrorKind: errorKind,
+              }}
+            />
           </div>
         )}
       </main>

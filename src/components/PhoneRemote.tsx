@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import {
   detectSwipeDirection,
+  getDeviceDisplayName,
   triggerHapticFeedback,
   type RokuApp,
   type RokuDevice,
@@ -43,7 +44,11 @@ interface PhoneRemoteProps {
   onTabChange: (tab: 'remote' | 'apps') => void;
   touchpadMode: boolean;
   onToggleTouchpad: () => void;
+  hapticsEnabled: boolean;
   errorKind: RokuErrorKind | null;
+  reconnectAttempt: number;
+  maxReconnectAttempts: number;
+  onCancelReconnect: () => void;
   onRetry: () => void;
   onKeyPress: (key: string) => void;
   onKeyHoldStart: (key: string) => void;
@@ -66,7 +71,11 @@ export function PhoneRemote({
   onTabChange,
   touchpadMode,
   onToggleTouchpad,
+  hapticsEnabled,
   errorKind,
+  reconnectAttempt,
+  maxReconnectAttempts,
+  onCancelReconnect,
   onRetry,
   onKeyPress,
   onKeyHoldStart,
@@ -100,7 +109,7 @@ export function PhoneRemote({
 
   const handleHoldStart = (key: string) => {
     setPressedKey(key);
-    triggerHapticFeedback(10);
+    triggerHapticFeedback(10, hapticsEnabled);
     onKeyHoldStart(key);
   };
 
@@ -110,7 +119,7 @@ export function PhoneRemote({
   };
 
   const handleQuickPress = (key: string, ms = 12) => {
-    triggerHapticFeedback(ms);
+    triggerHapticFeedback(ms, hapticsEnabled);
     onKeyPress(key);
   };
 
@@ -144,13 +153,18 @@ export function PhoneRemote({
     swipeFiredRef.current = false;
   };
 
+  const displayName = activeDevice ? getDeviceDisplayName(activeDevice) : 'Select Roku';
+
   const errorBanner = errorKind
     ? (() => {
         if (errorKind === 'wifi_disconnected') {
           return {
             icon: <WifiOff className="w-4 h-4 shrink-0 text-[#EF4444]" />,
             title: 'Wi-Fi disconnected',
-            body: 'Reconnect this device to the same local network as your Roku.',
+            body:
+              reconnectAttempt > 0
+                ? `Auto-reconnecting (attempt ${reconnectAttempt} of ${maxReconnectAttempts})...`
+                : 'Reconnect this device to the same local network as your Roku.',
             tone: 'border-[#EF4444]/40',
             titleColor: 'text-[#FCA5A5]',
           };
@@ -158,7 +172,7 @@ export function PhoneRemote({
         if (errorKind === 'device_sleeping') {
           return {
             icon: <Moon className="w-4 h-4 shrink-0 text-[#F59E0B]" />,
-            title: `${activeDevice?.friendlyName ?? 'Roku'} is in standby`,
+            title: `${displayName} is in standby`,
             body: 'Press Power to wake or retry once the TV turns on.',
             tone: 'border-[#F59E0B]/40',
             titleColor: 'text-[#FCD34D]',
@@ -167,7 +181,10 @@ export function PhoneRemote({
         return {
           icon: <AlertTriangle className="w-4 h-4 shrink-0 text-[#EF4444]" />,
           title: `Cannot reach ${activeDevice?.ip ?? 'host'}:8060`,
-          body: 'Verify IP and confirm Control by mobile apps is enabled in Roku Settings.',
+          body:
+            reconnectAttempt > 0
+              ? `Auto-reconnecting (attempt ${reconnectAttempt} of ${maxReconnectAttempts})...`
+              : 'Verify IP and confirm Control by mobile apps is enabled in Roku Settings.',
           tone: 'border-[#EF4444]/40',
           titleColor: 'text-[#FCA5A5]',
         };
@@ -202,7 +219,7 @@ export function PhoneRemote({
             <div className="min-w-0">
               <div className="flex items-center gap-1">
                 <span className="truncate text-[14px] font-semibold text-[#F1F3F7] leading-tight">
-                  {activeDevice?.friendlyName ?? 'Select Roku'}
+                  {displayName}
                 </span>
                 <ChevronDown className="w-4 h-4 shrink-0 text-[#94A3B8]" />
               </div>
@@ -242,14 +259,25 @@ export function PhoneRemote({
                   <p className="mt-0.5 text-[11px] leading-relaxed text-[#94A3B8]">
                     {errorBanner.body}
                   </p>
-                  <button
-                    type="button"
-                    onClick={onRetry}
-                    className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg bg-[#7C3AED] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#6D28D9] transition-colors whitespace-nowrap"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Retry connection
-                  </button>
+                  <div className="mt-2.5 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onRetry}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#7C3AED] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#6D28D9] transition-colors whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${reconnectAttempt > 0 ? 'animate-spin' : ''}`} />
+                      {reconnectAttempt > 0 ? 'Retry now' : 'Retry connection'}
+                    </button>
+                    {reconnectAttempt > 0 && (
+                      <button
+                        type="button"
+                        onClick={onCancelReconnect}
+                        className="rounded-lg bg-[#1D212C] px-2.5 py-1.5 text-[12px] font-medium text-[#CBD5E1] hover:text-white whitespace-nowrap"
+                      >
+                        Stop
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>

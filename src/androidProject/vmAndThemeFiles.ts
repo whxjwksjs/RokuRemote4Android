@@ -42,30 +42,43 @@ class RokuRemoteViewModel(
 
     private var holdRepeatJob: Job? = null
     private var scanJob: Job? = null
+    private var autoReconnectJob: Job? = null
     private var previousKeyboardText = ""
 
     init {
         viewModelScope.launch {
             deviceRepository.savedDevicesFlow.collect { saved ->
                 _uiState.update { state ->
-                    val currentActive = state.activeDevice
-                        ?: saved.firstOrNull()
+                    val updatedActive = state.activeDevice?.let { active ->
+                        saved.firstOrNull { it.id == active.id } ?: active
+                    } ?: saved.firstOrNull { it.isDefault } ?: saved.firstOrNull()
                     state.copy(
                         savedDevices = saved,
-                        activeDevice = currentActive
+                        activeDevice = updatedActive
                     )
                 }
             }
         }
 
         viewModelScope.launch {
+            deviceRepository.preferencesFlow.collect { prefs ->
+                _uiState.update { it.copy(preferences = prefs) }
+            }
+        }
+
+        viewModelScope.launch {
+            val prefs = deviceRepository.preferencesFlow.first()
             val saved = deviceRepository.savedDevicesFlow.first()
             val lastId = deviceRepository.lastActiveDeviceIdFlow.first()
-            val initial = saved.firstOrNull { it.id == lastId } ?: saved.firstOrNull()
+            val initial = saved.firstOrNull { it.isDefault }
+                ?: saved.firstOrNull { it.id == lastId }
+                ?: saved.firstOrNull()
             if (initial != null) {
                 selectDevice(initial, persist = false)
             }
-            scanForDevices()
+            if (prefs.autoScanOnLaunch) {
+                scanForDevices()
+            }
         }
     }
 
@@ -82,8 +95,14 @@ class RokuRemoteViewModel(
                 }
             )
         }
-        if (connected && _uiState.value.activeDevice == null) {
-            scanForDevices()
+        if (connected) {
+            if (_uiState.value.activeDevice != null && _uiState.value.preferences.autoReconnect) {
+                scheduleAutoReconnect()
+            } else if (_uiState.value.activeDevice == null) {
+                scanForDevices()
+            }
+        } else {
+            cancelAutoReconnect()
         }
     }
 
@@ -215,7 +234,81 @@ class RokuRemoteViewModel(
         }
     }
 
+    fun saveDevice(device: RokuDevice) {
+        viewModelScope.launch {
+            deviceRepository.saveDevice(device)
+        }
+    }
+
+    fun renameDevice(deviceId: String, nickname: String) {
+        viewModelScope.launch {
+            deviceRepository.renameDevice(deviceId, nickname)
+        }
+    }
+
+    fun setDefaultDevice(deviceId: String) {
+        viewModelScope.launch {
+            deviceRepository.setDefaultDevice(deviceId)
+        }
+    }
+
+    fun updatePreferences(transform: (com.rokucompose.remote.data.model.RemotePreferences) -> com.rokucompose.remote.data.model.RemotePreferences) {
+        val next = transform(_uiState.value.preferences)
+        _uiState.update { it.copy(preferences = next) }
+        viewModelScope.launch {
+            deviceRepository.updatePreferences(next)
+        }
+        if (!next.autoReconnect) {
+            cancelAutoReconnect()
+        }
+    }
+
+    fun scheduleAutoReconnect() {
+        val device = _uiState.value.activeDevice ?: return
+        if (!_uiState.value.preferences.autoReconnect || !_uiState.value.isWifiConnected) return
+        autoReconnectJob?.cancel()
+        val maxAttempts = _uiState.value.preferences.maxReconnectAttempts
+        autoReconnectJob = viewModelScope.launch {
+            for (attempt in 1..maxAttempts) {
+                val delayMs = minOf(10_000L, 1_500L * (1L shl (attempt - 1)))
+                _uiState.update { it.copy(isReconnecting = true, reconnectAttempt = attempt) }
+                delay(delayMs)
+                when (val result = ecpClient.fetchDeviceInfo(device.ip, device.isManual)) {
+                    is RemoteResult.Success -> {
+                        val refreshed = result.data.copy(
+                            nickname = device.nickname,
+                            isDefault = device.isDefault
+                        )
+                        _uiState.update {
+                            it.copy(
+                                isReconnecting = false,
+                                reconnectAttempt = 0,
+                                activeDevice = refreshed,
+                                isPoweredOn = !refreshed.isSleeping,
+                                activeError = null
+                            )
+                        }
+                        deviceRepository.saveDevice(refreshed)
+                        loadApps()
+                        return@launch
+                    }
+                    is RemoteResult.Failure -> {
+                        _uiState.update { it.copy(activeError = result.error) }
+                    }
+                }
+            }
+            _uiState.update { it.copy(isReconnecting = false, reconnectAttempt = 0) }
+        }
+    }
+
+    fun cancelAutoReconnect() {
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        _uiState.update { it.copy(isReconnecting = false, reconnectAttempt = 0) }
+    }
+
     fun retryActiveConnection() {
+        cancelAutoReconnect()
         if (!_uiState.value.isWifiConnected) {
             _uiState.update { it.copy(activeError = RokuError.WifiDisconnected) }
             return
@@ -228,22 +321,29 @@ class RokuRemoteViewModel(
         viewModelScope.launch {
             when (val result = ecpClient.fetchDeviceInfo(active.ip, active.isManual)) {
                 is RemoteResult.Success -> {
-                    val refreshed = result.data
+                    val refreshed = result.data.copy(
+                        nickname = active.nickname,
+                        isDefault = active.isDefault
+                    )
                     _uiState.update {
                         it.copy(
                             activeDevice = refreshed,
                             isPoweredOn = !refreshed.isSleeping,
                             activeError = if (refreshed.isSleeping) {
-                                RokuError.DeviceSleeping(refreshed.friendlyName)
+                                RokuError.DeviceSleeping(refreshed.displayName)
                             } else {
                                 null
                             }
                         )
                     }
+                    deviceRepository.saveDevice(refreshed)
                     loadApps()
                 }
                 is RemoteResult.Failure -> {
                     _uiState.update { it.copy(activeError = result.error) }
+                    if (_uiState.value.preferences.autoReconnect) {
+                        scheduleAutoReconnect()
+                    }
                 }
             }
         }
@@ -430,6 +530,7 @@ class RokuRemoteViewModel(
     override fun onCleared() {
         holdRepeatJob?.cancel()
         scanJob?.cancel()
+        autoReconnectJob?.cancel()
         super.onCleared()
     }
 
@@ -657,7 +758,7 @@ class MainActivity : ComponentActivity() {
                                         Column {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 Text(
-                                                    text = state.activeDevice?.friendlyName ?: "Select Roku",
+                                                    text = state.activeDevice?.displayName ?: "Select Roku",
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                     color = TextPrimary
@@ -756,7 +857,13 @@ class MainActivity : ComponentActivity() {
                         onDismiss = { viewModel.setDeviceSheetVisible(false) },
                         onScan = viewModel::scanForDevices,
                         onSelectDevice = { viewModel.selectDevice(it) },
+                        onSaveDevice = viewModel::saveDevice,
+                        onRenameDevice = viewModel::renameDevice,
+                        onSetDefaultDevice = viewModel::setDefaultDevice,
                         onRemoveSaved = viewModel::removeSavedDevice,
+                        onToggleAutoReconnect = { enabled ->
+                            viewModel.updatePreferences { it.copy(autoReconnect = enabled) }
+                        },
                         onManualIpChange = viewModel::updateManualIpInput,
                         onConnectManualIp = viewModel::connectManualIp
                     )

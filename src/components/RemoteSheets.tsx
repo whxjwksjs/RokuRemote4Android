@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
   Check,
   CornerDownLeft,
   Delete,
+  Pencil,
   RefreshCw,
+  Star,
   Trash2,
   Tv,
   X,
@@ -11,8 +14,11 @@ import {
 import {
   ROKU_TV_INPUTS,
   computeTextDiffToEcpKeys,
+  formatLastConnected,
+  getDeviceDisplayName,
   isPrivateLanIp,
   validateIpv4,
+  type RemotePreferences,
   type RokuDevice,
 } from '../utils/rokuEcp';
 
@@ -21,10 +27,15 @@ interface DeviceSwitcherOverlayProps {
   devices: RokuDevice[];
   activeDeviceId: string | null;
   isScanning: boolean;
+  preferences: RemotePreferences;
   onScan: () => void;
   onSelect: (device: RokuDevice) => void;
+  onSaveDevice: (device: RokuDevice) => void;
+  onRename: (deviceId: string, nickname: string) => void;
+  onSetDefault: (deviceId: string) => void;
   onDelete: (deviceId: string) => void;
-  onAddManualIp: (ip: string) => void;
+  onTogglePreference: (key: keyof Pick<RemotePreferences, 'autoReconnect' | 'autoScanOnLaunch' | 'hapticsEnabled' | 'keepScreenAwake'>) => void;
+  onAddManualIp: (ip: string, nickname?: string) => void;
   onClose: () => void;
 }
 
@@ -33,16 +44,27 @@ export function DeviceSwitcherOverlay({
   devices,
   activeDeviceId,
   isScanning,
+  preferences,
   onScan,
   onSelect,
+  onSaveDevice,
+  onRename,
+  onSetDefault,
   onDelete,
+  onTogglePreference,
   onAddManualIp,
   onClose,
 }: DeviceSwitcherOverlayProps) {
   const [manualIp, setManualIp] = useState('');
+  const [manualName, setManualName] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState('');
 
   if (!open) return null;
+
+  const savedDevices = devices.filter((d) => d.isSaved);
+  const discoveredOnly = devices.filter((d) => !d.isSaved);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -52,8 +74,20 @@ export function DeviceSwitcherOverlay({
       return;
     }
     setError(null);
-    onAddManualIp(trimmed);
+    onAddManualIp(trimmed, manualName.trim() || undefined);
     setManualIp('');
+    setManualName('');
+  };
+
+  const commitRename = (deviceId: string) => {
+    onRename(deviceId, draftName);
+    setEditingId(null);
+    setDraftName('');
+  };
+
+  const startRename = (device: RokuDevice) => {
+    setEditingId(device.id);
+    setDraftName(getDeviceDisplayName(device));
   };
 
   return (
@@ -63,10 +97,15 @@ export function DeviceSwitcherOverlay({
       aria-label="Roku device switcher"
       className="absolute inset-0 z-30 flex flex-col justify-end bg-black/70 backdrop-blur-[2px]"
     >
-      <div className="max-h-[85%] overflow-y-auto rounded-t-[24px] bg-[#141720] border-t border-white/10 p-4">
+      <div className="max-h-[90%] overflow-y-auto rounded-t-[24px] bg-[#141720] border-t border-white/10 p-4">
         <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15" aria-hidden="true" />
         <div className="flex items-center justify-between mb-3">
-          <h3 className="text-[15px] font-semibold text-[#F1F3F7]">Roku devices</h3>
+          <div>
+            <h3 className="text-[15px] font-semibold text-[#F1F3F7]">Roku devices</h3>
+            <p className="text-[11px] text-[#94A3B8]">
+              {savedDevices.length} saved · {discoveredOnly.length} nearby
+            </p>
+          </div>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -88,47 +127,164 @@ export function DeviceSwitcherOverlay({
           </div>
         </div>
 
-        <ul className="divide-y divide-white/[0.06] mb-4">
-          {devices.map((device) => {
-            const isActive = device.id === activeDeviceId;
-            return (
-              <li key={device.id} className="flex items-center gap-2 py-2.5">
-                <button
-                  type="button"
-                  onClick={() => onSelect(device)}
-                  className="flex flex-1 min-w-0 items-center gap-3 text-left rounded-lg py-0.5 hover:opacity-90"
-                >
-                  <Tv className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#A78BFA]' : 'text-[#64748B]'}`} />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-[13px] font-medium text-[#F1F3F7]">
-                      {device.friendlyName}
-                    </p>
-                    <p className="truncate text-[11px] text-[#94A3B8] font-mono tabular-nums">
-                      {device.modelName} · {device.ip}
-                    </p>
-                  </div>
-                </button>
-                {isActive ? (
-                  <Check className="w-4 h-4 shrink-0 text-[#A78BFA]" aria-label="Active device" />
-                ) : (
+        {/* Saved Devices */}
+        {savedDevices.length > 0 && (
+          <div className="mb-3">
+            <p className="text-[11px] font-medium text-[#94A3B8] mb-1">Saved TVs &amp; players</p>
+            <ul className="divide-y divide-white/[0.06]">
+              {savedDevices.map((device) => {
+                const isActive = device.id === activeDeviceId;
+                const displayName = getDeviceDisplayName(device);
+                const isEditing = editingId === device.id;
+
+                return (
+                  <li key={device.id} className="py-2">
+                    {isEditing ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          commitRename(device.id);
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          value={draftName}
+                          onChange={(e) => setDraftName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setEditingId(null);
+                              setDraftName('');
+                            }
+                          }}
+                          placeholder={device.friendlyName}
+                          aria-label={`Rename ${displayName}`}
+                          autoFocus
+                          className="h-9 flex-1 min-w-0 rounded-lg bg-[#0A0B0F] border border-[#7C3AED] px-2.5 text-[12.5px] text-[#F1F3F7]"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Save device name"
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#7C3AED] text-white hover:bg-[#6D28D9]"
+                        >
+                          <Check className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          aria-label="Cancel rename"
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#1D212C] text-[#94A3B8] hover:text-white"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onSelect(device)}
+                          className="flex flex-1 min-w-0 items-center gap-2.5 text-left rounded-lg py-0.5 pr-1 hover:opacity-90"
+                        >
+                          <Tv className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#A78BFA]' : 'text-[#64748B]'}`} />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-[13px] font-medium text-[#F1F3F7]">
+                              {displayName}
+                              {isActive && <span className="ml-1.5 text-[10px] font-normal text-[#A78BFA]">Active</span>}
+                            </p>
+                            <p className="truncate text-[10.5px] text-[#94A3B8] font-mono tabular-nums">
+                              {device.ip} · {formatLastConnected(device.lastConnectedAt)}
+                            </p>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSetDefault(device.id)}
+                          aria-label={device.isDefault ? `${displayName} is default startup device` : `Set ${displayName} as default`}
+                          aria-pressed={Boolean(device.isDefault)}
+                          title={device.isDefault ? 'Default on launch' : 'Set as default on launch'}
+                          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-white/[0.06] ${
+                            device.isDefault ? 'text-[#F59E0B]' : 'text-[#64748B] hover:text-[#F59E0B]'
+                          }`}
+                        >
+                          <Star className="w-3.5 h-3.5" fill={device.isDefault ? 'currentColor' : 'none'} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => startRename(device)}
+                          aria-label={`Rename ${displayName}`}
+                          title="Rename"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#64748B] hover:bg-white/[0.06] hover:text-white"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDelete(device.id)}
+                          aria-label={`Remove ${displayName}`}
+                          title="Remove from saved list"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#64748B] hover:bg-white/[0.06] hover:text-[#EF4444]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+
+        {/* Discovered (Unsaved) Devices */}
+        {discoveredOnly.length > 0 && (
+          <div className="mb-3 border-t border-white/[0.06] pt-2.5">
+            <p className="text-[11px] font-medium text-[#94A3B8] mb-1">Discovered on Wi-Fi</p>
+            <ul className="divide-y divide-white/[0.06]">
+              {discoveredOnly.map((device) => (
+                <li key={device.id} className="flex items-center gap-2 py-2">
                   <button
                     type="button"
-                    onClick={() => onDelete(device.id)}
-                    aria-label={`Forget ${device.friendlyName}`}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#64748B] hover:bg-white/[0.06] hover:text-[#EF4444]"
+                    onClick={() => onSelect(device)}
+                    className="flex flex-1 min-w-0 items-center gap-2.5 text-left rounded-lg py-0.5 hover:opacity-90"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Tv className="w-4 h-4 shrink-0 text-[#64748B]" />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[13px] font-medium text-[#F1F3F7]">
+                        {device.friendlyName}
+                      </p>
+                      <p className="truncate text-[10.5px] text-[#94A3B8] font-mono tabular-nums">
+                        {device.modelName} · {device.ip}
+                      </p>
+                    </div>
                   </button>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+                  <button
+                    type="button"
+                    onClick={() => onSaveDevice(device)}
+                    aria-label={`Save ${device.friendlyName}`}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#1D212C] border border-white/[0.08] px-2.5 text-[11px] font-medium text-[#E2E8F0] hover:border-[#7C3AED]/60 shrink-0"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5 text-[#A78BFA]" />
+                    Save
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
 
+        {/* Manual IP + Optional Nickname */}
         <form onSubmit={handleManualSubmit} className="space-y-2 border-t border-white/[0.08] pt-3">
           <label htmlFor="manual-ip-field" className="block text-[12px] font-medium text-[#CBD5E1]">
-            Connect by manual IP
+            Add device by IP
           </label>
+          <input
+            type="text"
+            value={manualName}
+            onChange={(e) => setManualName(e.target.value)}
+            placeholder="Custom name (optional, e.g. Patio TV)"
+            aria-label="Custom name for manual Roku device"
+            className="h-9 w-full rounded-xl bg-[#0A0B0F] border border-white/[0.08] px-3 text-[12.5px] text-[#F1F3F7] placeholder:text-[#64748B]"
+          />
           <div className="flex gap-2">
             <input
               id="manual-ip-field"
@@ -139,17 +295,55 @@ export function DeviceSwitcherOverlay({
                 if (error) setError(null);
               }}
               placeholder="192.168.1.55"
-              className="h-10 flex-1 min-w-0 rounded-xl bg-[#0A0B0F] border border-white/[0.1] px-3 font-mono text-[13px] text-[#F1F3F7] placeholder:text-[#64748B]"
+              className="h-9 flex-1 min-w-0 rounded-xl bg-[#0A0B0F] border border-white/[0.1] px-3 font-mono text-[12.5px] text-[#F1F3F7] placeholder:text-[#64748B]"
             />
             <button
               type="submit"
-              className="h-10 rounded-xl bg-[#7C3AED] px-4 text-[13px] font-medium text-white hover:bg-[#6D28D9] whitespace-nowrap shrink-0"
+              className="h-9 rounded-xl bg-[#7C3AED] px-3.5 text-[12.5px] font-medium text-white hover:bg-[#6D28D9] whitespace-nowrap shrink-0"
             >
-              Connect
+              Add
             </button>
           </div>
           {error && <p className="text-[11px] text-[#FCA5A5]">{error}</p>}
         </form>
+
+        {/* Quality of Life Preferences */}
+        <div className="mt-3 border-t border-white/[0.08] pt-3 space-y-2">
+          <p className="text-[12px] font-medium text-[#CBD5E1]">Connection preferences</p>
+          {(
+            [
+              { key: 'autoReconnect', label: 'Auto-reconnect on drop', desc: 'Retry with exponential backoff' },
+              { key: 'autoScanOnLaunch', label: 'Auto-scan Wi-Fi on launch', desc: 'Find new Rokus automatically' },
+              { key: 'hapticsEnabled', label: 'Haptic button feedback', desc: 'Vibrate on keypress' },
+            ] as const
+          ).map((item) => {
+            const enabled = preferences[item.key];
+            return (
+              <div key={item.key} className="flex items-center justify-between gap-3 py-1">
+                <div className="min-w-0">
+                  <p className="text-[12px] font-medium text-[#E2E8F0]">{item.label}</p>
+                  <p className="text-[10.5px] text-[#64748B]">{item.desc}</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enabled}
+                  aria-label={item.label}
+                  onClick={() => onTogglePreference(item.key)}
+                  className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+                    enabled ? 'bg-[#7C3AED]' : 'bg-[#252A38]'
+                  }`}
+                >
+                  <span
+                    className={`block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                      enabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                    }`}
+                  />
+                </button>
+              </div>
+            );
+          })}
+        </div>
       </div>
     </div>
   );

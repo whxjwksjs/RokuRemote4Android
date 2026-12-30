@@ -21,12 +21,31 @@ export interface RokuDevice {
   powerMode: RokuPowerMode;
   isSaved?: boolean;
   isManual?: boolean;
+  isDefault?: boolean;
+  nickname?: string;
+  lastConnectedAt?: number;
   activeAppId?: string | null;
   activeInput?: string | null;
   volume?: number;
   muted?: boolean;
   isPlaying?: boolean;
 }
+
+export interface RemotePreferences {
+  autoReconnect: boolean;
+  autoScanOnLaunch: boolean;
+  hapticsEnabled: boolean;
+  keepScreenAwake: boolean;
+  maxReconnectAttempts: number;
+}
+
+export const DEFAULT_REMOTE_PREFERENCES: RemotePreferences = {
+  autoReconnect: true,
+  autoScanOnLaunch: true,
+  hapticsEnabled: true,
+  keepScreenAwake: false,
+  maxReconnectAttempts: 4,
+};
 
 export interface RokuApp {
   id: string;
@@ -38,14 +57,20 @@ export interface RokuApp {
   initials: string;
 }
 
+export type DiagnosticLevel = 'INFO' | 'WARN' | 'ERROR';
+
+export type LogFilterKind = 'ALL' | 'ERRORS' | 'HTTP' | 'UDP';
+
 export interface EcpLogEntry {
   id: string;
   timestamp: string;
-  method: 'GET' | 'POST' | 'UDP';
+  method: 'GET' | 'POST' | 'UDP' | 'SYS';
   url: string;
   status: number | 'SENT' | 'ERR';
   latencyMs: number;
   summary: string;
+  level?: DiagnosticLevel;
+  errorDetail?: string;
   responsePreview?: string;
 }
 
@@ -230,7 +255,8 @@ export function computeTextDiffToEcpKeys(previous: string, next: string): string
   return [...deletes, ...inserts];
 }
 
-export function triggerHapticFeedback(ms = 12): void {
+export function triggerHapticFeedback(ms = 12, enabled = true): void {
+  if (!enabled) return;
   if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
     try {
       navigator.vibrate(ms);
@@ -238,6 +264,220 @@ export function triggerHapticFeedback(ms = 12): void {
       // Ignore if blocked by browser autoplay/gesture policies
     }
   }
+}
+
+export function getDeviceDisplayName(device: Pick<RokuDevice, 'friendlyName' | 'nickname'>): string {
+  const nick = device.nickname?.trim();
+  return nick && nick.length > 0 ? nick : device.friendlyName;
+}
+
+export function upsertSavedDevice(devices: RokuDevice[], target: RokuDevice): RokuDevice[] {
+  const exists = devices.some((d) => d.id === target.id || d.ip === target.ip);
+  const normalized: RokuDevice = {
+    ...target,
+    isSaved: true,
+    lastConnectedAt: target.lastConnectedAt ?? Date.now(),
+  };
+  if (exists) {
+    return devices.map((d) =>
+      d.id === target.id || d.ip === target.ip
+        ? {
+            ...d,
+            ...normalized,
+            nickname: target.nickname ?? d.nickname,
+            isDefault: target.isDefault ?? d.isDefault,
+            isSaved: true,
+          }
+        : d
+    );
+  }
+  const hasDefault = devices.some((d) => d.isDefault);
+  return [{ ...normalized, isDefault: normalized.isDefault ?? !hasDefault }, ...devices];
+}
+
+export function renameSavedDevice(
+  devices: RokuDevice[],
+  deviceId: string,
+  nickname: string
+): RokuDevice[] {
+  const trimmed = nickname.trim().slice(0, 40);
+  return devices.map((d) =>
+    d.id === deviceId
+      ? {
+          ...d,
+          nickname: trimmed.length > 0 ? trimmed : undefined,
+        }
+      : d
+  );
+}
+
+export function removeSavedDevice(devices: RokuDevice[], deviceId: string): RokuDevice[] {
+  const target = devices.find((d) => d.id === deviceId);
+  if (!target) return devices;
+  const remaining = devices.filter((d) => d.id !== deviceId);
+  if (target.isDefault && remaining.length > 0) {
+    const firstSavedIdx = remaining.findIndex((d) => d.isSaved);
+    const nextDefaultIdx = firstSavedIdx >= 0 ? firstSavedIdx : 0;
+    return remaining.map((d, idx) => (idx === nextDefaultIdx ? { ...d, isDefault: true } : d));
+  }
+  return remaining;
+}
+
+export function setDefaultSavedDevice(devices: RokuDevice[], deviceId: string): RokuDevice[] {
+  return devices.map((d) => ({
+    ...d,
+    isDefault: d.id === deviceId,
+    isSaved: d.id === deviceId ? true : d.isSaved,
+  }));
+}
+
+export function formatLastConnected(timestamp: number | undefined, now = Date.now()): string {
+  if (!timestamp) return 'Never connected';
+  const diffSec = Math.max(0, Math.floor((now - timestamp) / 1000));
+  if (diffSec < 45) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays === 1) return 'Yesterday';
+  return `${diffDays}d ago`;
+}
+
+export function getReconnectDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(1, attempt);
+  // Exponential backoff: 1.5s, 3s, 6s, 10s (capped)
+  return Math.min(10_000, Math.round(1_500 * Math.pow(2, safeAttempt - 1)));
+}
+
+export function pickInitialActiveDevice(devices: RokuDevice[]): RokuDevice | null {
+  return (
+    devices.find((d) => d.isDefault) ??
+    devices.find((d) => d.isSaved) ??
+    devices[0] ??
+    null
+  );
+}
+
+export function getLogLevel(entry: EcpLogEntry): DiagnosticLevel {
+  if (entry.level) return entry.level;
+  if (entry.status === 'ERR') return 'ERROR';
+  return 'INFO';
+}
+
+export function filterLogs(
+  logs: EcpLogEntry[],
+  filter: LogFilterKind,
+  query = ''
+): EcpLogEntry[] {
+  const q = query.trim().toLowerCase();
+  return logs.filter((entry) => {
+    const level = getLogLevel(entry);
+    if (filter === 'ERRORS' && level === 'INFO') return false;
+    if (filter === 'HTTP' && entry.method !== 'GET' && entry.method !== 'POST') return false;
+    if (filter === 'UDP' && entry.method !== 'UDP') return false;
+    if (!q) return true;
+    return (
+      entry.url.toLowerCase().includes(q) ||
+      entry.summary.toLowerCase().includes(q) ||
+      (entry.errorDetail?.toLowerCase().includes(q) ?? false) ||
+      entry.method.toLowerCase().includes(q)
+    );
+  });
+}
+
+export interface DiagnosticsContext {
+  generatedAt?: string;
+  activeDevice: RokuDevice | null;
+  savedCount: number;
+  totalDiscoveredCount: number;
+  preferences: RemotePreferences;
+  activeErrorKind: RokuErrorKind | null;
+  logs: EcpLogEntry[];
+}
+
+export function formatDiagnosticsReport(ctx: DiagnosticsContext): string {
+  const generatedAt = ctx.generatedAt ?? new Date().toISOString();
+  const errorCount = ctx.logs.filter((l) => getLogLevel(l) === 'ERROR').length;
+  const warnCount = ctx.logs.filter((l) => getLogLevel(l) === 'WARN').length;
+  const deviceLabel = ctx.activeDevice
+    ? `${getDeviceDisplayName(ctx.activeDevice)} (${ctx.activeDevice.modelName}) @ ${ctx.activeDevice.ip}:${ctx.activeDevice.port} [OS ${ctx.activeDevice.softwareVersion}, ${ctx.activeDevice.powerMode}]`
+    : 'None';
+
+  const lines: string[] = [
+    'RokuCompose Diagnostics Report',
+    `Generated: ${generatedAt}`,
+    `Active Device: ${deviceLabel}`,
+    `Saved Devices: ${ctx.savedCount} (${ctx.totalDiscoveredCount} total known)`,
+    `Active Fault State: ${ctx.activeErrorKind ?? 'none'}`,
+    `Preferences: autoReconnect=${ctx.preferences.autoReconnect}, autoScanOnLaunch=${ctx.preferences.autoScanOnLaunch}, hapticsEnabled=${ctx.preferences.hapticsEnabled}`,
+    `Log Summary: ${ctx.logs.length} total, ${errorCount} errors, ${warnCount} warnings`,
+    '',
+    '--- Event Log (newest first) ---',
+  ];
+
+  if (ctx.logs.length === 0) {
+    lines.push('(no log entries captured)');
+  } else {
+    for (const entry of ctx.logs) {
+      const level = getLogLevel(entry);
+      const statusText = entry.status === 200 ? '200 OK' : String(entry.status);
+      lines.push(
+        `[${entry.timestamp}] [${level}] ${entry.method} ${entry.url} -> ${statusText} (${entry.latencyMs}ms) | ${entry.summary}`
+      );
+      if (entry.errorDetail) {
+        lines.push(`    detail: ${entry.errorDetail}`);
+      }
+    }
+  }
+  return lines.join('\n');
+}
+
+export function formatDiagnosticsJson(ctx: DiagnosticsContext): string {
+  const generatedAt = ctx.generatedAt ?? new Date().toISOString();
+  return JSON.stringify(
+    {
+      app: 'RokuCompose',
+      generatedAt,
+      activeErrorKind: ctx.activeErrorKind,
+      activeDevice: ctx.activeDevice
+        ? {
+            id: ctx.activeDevice.id,
+            displayName: getDeviceDisplayName(ctx.activeDevice),
+            modelName: ctx.activeDevice.modelName,
+            ip: ctx.activeDevice.ip,
+            port: ctx.activeDevice.port,
+            softwareVersion: ctx.activeDevice.softwareVersion,
+            powerMode: ctx.activeDevice.powerMode,
+          }
+        : null,
+      savedCount: ctx.savedCount,
+      totalDiscoveredCount: ctx.totalDiscoveredCount,
+      preferences: ctx.preferences,
+      logs: ctx.logs.map((l) => ({
+        ...l,
+        level: getLogLevel(l),
+      })),
+    },
+    null,
+    2
+  );
+}
+
+export function downloadTextFile(
+  content: string,
+  filename: string,
+  mimeType = 'text/plain;charset=utf-8'
+): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const ROKU_TV_INPUTS = [
@@ -253,6 +493,7 @@ export const INITIAL_DISCOVERED_DEVICES: RokuDevice[] = [
   {
     id: 'YH004A882193',
     friendlyName: 'Living Room TCL 65"',
+    nickname: 'Living Room TV',
     modelName: 'TCL 65Q750G Roku TV',
     modelNumber: 'G216X',
     serialNumber: 'YH004A882193',
@@ -262,6 +503,8 @@ export const INITIAL_DISCOVERED_DEVICES: RokuDevice[] = [
     softwareVersion: '14.1.4',
     powerMode: 'PowerOn',
     isSaved: true,
+    isDefault: true,
+    lastConnectedAt: Date.now() - 2 * 60 * 1000,
     volume: 34,
     muted: false,
     isPlaying: true,
@@ -280,6 +523,8 @@ export const INITIAL_DISCOVERED_DEVICES: RokuDevice[] = [
     softwareVersion: '14.0.9',
     powerMode: 'PowerOn',
     isSaved: true,
+    isDefault: false,
+    lastConnectedAt: Date.now() - 4 * 60 * 60 * 1000,
     volume: 22,
     muted: false,
     isPlaying: false,
@@ -298,6 +543,7 @@ export const INITIAL_DISCOVERED_DEVICES: RokuDevice[] = [
     softwareVersion: '13.1.4',
     powerMode: 'Standby',
     isSaved: false,
+    isDefault: false,
     volume: 18,
     muted: true,
     isPlaying: false,

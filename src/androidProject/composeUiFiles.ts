@@ -454,7 +454,7 @@ fun KeyboardInputDialog(
     path: 'app/src/main/java/com/rokucompose/remote/ui/components/DeviceSwitcherSheet.kt',
     group: 'Compose UI',
     language: 'kotlin',
-    description: 'Modal bottom sheet for SSDP discovery, saved device selection, removal, and manual IP fallback.',
+    description: 'Modal bottom sheet managing saved devices (rename, star default, remove), SSDP discovery, manual IP fallback, and QoL switches.',
     content: `package com.rokucompose.remote.ui.components
 
 import androidx.compose.foundation.clickable
@@ -470,10 +470,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -483,9 +488,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -506,10 +516,17 @@ fun DeviceSwitcherSheet(
     onDismiss: () -> Unit,
     onScan: () -> Unit,
     onSelectDevice: (RokuDevice) -> Unit,
+    onSaveDevice: (RokuDevice) -> Unit,
+    onRenameDevice: (String, String) -> Unit,
+    onSetDefaultDevice: (String) -> Unit,
     onRemoveSaved: (String) -> Unit,
+    onToggleAutoReconnect: (Boolean) -> Unit,
     onManualIpChange: (String) -> Unit,
     onConnectManualIp: () -> Unit
 ) {
+    var editingDevice by remember { mutableStateOf<RokuDevice?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = SlateSurface
@@ -541,70 +558,128 @@ fun DeviceSwitcherSheet(
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
+
+            val unsavedDiscovered = state.discoveredDevices.filter { discovered ->
+                state.savedDevices.none { it.id == discovered.id || it.ip == discovered.ip }
+            }
 
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(220.dp)
+                    .height(250.dp)
             ) {
-                val combined = (state.discoveredDevices + state.savedDevices)
-                    .distinctBy { it.id }
-
-                if (combined.isEmpty() && !state.isScanning) {
+                if (state.savedDevices.isNotEmpty()) {
                     item {
-                        Text(
-                            text = "No Roku devices discovered via SSDP yet. Enter an IP address below.",
-                            color = TextSecondary,
-                            modifier = Modifier.padding(vertical = 16.dp)
-                        )
+                        Text("Saved TVs & players", color = TextSecondary, modifier = Modifier.padding(vertical = 4.dp))
                     }
-                }
-
-                items(combined, key = { it.id }) { device ->
-                    val isActive = device.id == state.activeDevice?.id
-                    val isSaved = state.savedDevices.any { it.id == device.id }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelectDevice(device) }
-                            .padding(vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Tv,
-                            contentDescription = null,
-                            tint = if (isActive) RokuViolet else TextSecondary
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(device.friendlyName, color = TextPrimary)
-                            Text(
-                                text = "\${device.modelName} · \${device.ip}",
-                                color = TextSecondary
-                            )
-                        }
-                        if (isActive) {
+                    items(state.savedDevices, key = { "saved_\${it.id}" }) { device ->
+                        val isActive = device.id == state.activeDevice?.id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectDevice(device) }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = "Active device",
-                                tint = RokuViolet
+                                imageVector = Icons.Rounded.Tv,
+                                contentDescription = null,
+                                tint = if (isActive) RokuViolet else TextSecondary
                             )
-                        } else if (isSaved) {
-                            IconButton(onClick = { onRemoveSaved(device.id) }) {
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(device.displayName, color = TextPrimary)
+                                Text(
+                                    text = "\${device.modelName} · \${device.ip}",
+                                    color = TextSecondary
+                                )
+                            }
+                            IconButton(onClick = { onSetDefaultDevice(device.id) }) {
                                 Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "Forget saved device",
+                                    imageVector = if (device.isDefault) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                    contentDescription = "Set default startup device",
+                                    tint = if (device.isDefault) RokuViolet else TextSecondary
+                                )
+                            }
+                            IconButton(onClick = {
+                                editingDevice = device
+                                renameDraft = device.displayName
+                            }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Rename device",
                                     tint = TextSecondary
                                 )
                             }
+                            if (isActive) {
+                                Icon(Icons.Rounded.Check, contentDescription = "Active", tint = RokuViolet)
+                            } else {
+                                IconButton(onClick = { onRemoveSaved(device.id) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Remove saved device",
+                                        tint = TextSecondary
+                                    )
+                                }
+                            }
                         }
+                        HorizontalDivider(color = HairlineBorder)
                     }
-                    HorizontalDivider(color = HairlineBorder)
+                }
+
+                if (unsavedDiscovered.isNotEmpty()) {
+                    item {
+                        Text(
+                            "Discovered on Wi-Fi",
+                            color = TextSecondary,
+                            modifier = Modifier.padding(top = 12.dp, bottom = 4.dp)
+                        )
+                    }
+                    items(unsavedDiscovered, key = { "disc_\${it.id}" }) { device ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectDevice(device) }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Tv, contentDescription = null, tint = TextSecondary)
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(device.friendlyName, color = TextPrimary)
+                                Text("\${device.modelName} · \${device.ip}", color = TextSecondary)
+                            }
+                            IconButton(onClick = { onSaveDevice(device) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.BookmarkAdd,
+                                    contentDescription = "Save device",
+                                    tint = RokuViolet
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = HairlineBorder)
+                    }
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto-reconnect", color = TextPrimary)
+                    Text("Retry automatically with backoff on drop", color = TextSecondary)
+                }
+                Switch(
+                    checked = state.preferences.autoReconnect,
+                    onCheckedChange = onToggleAutoReconnect
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
             Text("Connect by IP address", color = TextPrimary)
             Spacer(Modifier.height(8.dp))
 
@@ -635,6 +710,39 @@ fun DeviceSwitcherSheet(
                 Text(state.manualIpError, color = StatusRose)
             }
         }
+    }
+
+    editingDevice?.let { target ->
+        AlertDialog(
+            onDismissRequest = { editingDevice = null },
+            containerColor = SlateSurface,
+            title = { Text("Rename device", color = TextPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    singleLine = true,
+                    label = { Text("Custom nickname") },
+                    placeholder = { Text(target.friendlyName) }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRenameDevice(target.id, renameDraft)
+                        editingDevice = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RokuViolet)
+                ) {
+                    Text("Save", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingDevice = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
     }
 }
 `,

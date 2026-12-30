@@ -61,11 +61,24 @@ data class RokuDevice(
     val isTv: Boolean = false,
     val softwareVersion: String = "14.0",
     val powerMode: String = "PowerOn",
-    val isManual: Boolean = false
+    val isManual: Boolean = false,
+    val nickname: String? = null,
+    val isDefault: Boolean = false,
+    val lastConnectedAtMs: Long = 0L
 ) {
     val baseUrl: String get() = "http://\$ip:\$port"
     val isSleeping: Boolean get() = powerMode.equals("Standby", ignoreCase = true)
+    val displayName: String get() = nickname?.trim()?.takeIf { it.isNotEmpty() } ?: friendlyName
 }
+
+@Serializable
+data class RemotePreferences(
+    val autoReconnect: Boolean = true,
+    val autoScanOnLaunch: Boolean = true,
+    val hapticsEnabled: Boolean = true,
+    val keepScreenAwake: Boolean = false,
+    val maxReconnectAttempts: Int = 4
+)
 
 @Serializable
 data class RokuApp(
@@ -133,6 +146,9 @@ data class RokuRemoteUiState(
     val isScanning: Boolean = false,
     val isLoadingApps: Boolean = false,
     val isConnectingManualIp: Boolean = false,
+    val isReconnecting: Boolean = false,
+    val reconnectAttempt: Int = 0,
+    val preferences: RemotePreferences = RemotePreferences(),
     val discoveredDevices: List<RokuDevice> = emptyList(),
     val savedDevices: List<RokuDevice> = emptyList(),
     val activeDevice: RokuDevice? = null,
@@ -629,7 +645,7 @@ class RokuEcpClient {
     path: 'app/src/main/java/com/rokucompose/remote/data/storage/DevicePreferencesRepository.kt',
     group: 'Data & Network',
     language: 'kotlin',
-    description: 'DataStore Preferences repository persisting saved Roku devices and active device ID.',
+    description: 'DataStore Preferences repository persisting saved Roku devices, nicknames, default device, and QoL settings.',
     content: `package com.rokucompose.remote.data.storage
 
 import android.content.Context
@@ -638,6 +654,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.rokucompose.remote.data.model.RemotePreferences
 import com.rokucompose.remote.data.model.RokuDevice
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -666,33 +683,76 @@ class DevicePreferencesRepository(
         prefs[LAST_ACTIVE_ID_KEY]
     }
 
+    val preferencesFlow: Flow<RemotePreferences> = context.rokuDataStore.data.map { prefs ->
+        val raw = prefs[REMOTE_PREFS_KEY] ?: return@map RemotePreferences()
+        runCatching { json.decodeFromString<RemotePreferences>(raw) }
+            .getOrDefault(RemotePreferences())
+    }
+
     suspend fun saveDevice(device: RokuDevice) {
         context.rokuDataStore.edit { prefs ->
-            val current = prefs[SAVED_DEVICES_KEY]
-                ?.let { raw -> runCatching { json.decodeFromString<List<RokuDevice>>(raw) }.getOrNull() }
-                ?: emptyList()
-            val updated = listOf(device) + current.filterNot {
+            val current = readDevices(prefs)
+            val existing = current.firstOrNull { it.id == device.id || it.ip == device.ip }
+            val hasDefault = current.any { it.isDefault }
+            val merged = device.copy(
+                nickname = device.nickname ?: existing?.nickname,
+                isDefault = if (existing != null) existing.isDefault else !hasDefault,
+                lastConnectedAtMs = System.currentTimeMillis()
+            )
+            val updated = listOf(merged) + current.filterNot {
                 it.id == device.id || it.ip == device.ip
             }
             prefs[SAVED_DEVICES_KEY] = json.encodeToString(updated)
-            prefs[LAST_ACTIVE_ID_KEY] = device.id
+            prefs[LAST_ACTIVE_ID_KEY] = merged.id
+        }
+    }
+
+    suspend fun renameDevice(deviceId: String, nickname: String) {
+        val clean = nickname.trim().take(40).ifEmpty { null }
+        context.rokuDataStore.edit { prefs ->
+            val updated = readDevices(prefs).map { device ->
+                if (device.id == deviceId) device.copy(nickname = clean) else device
+            }
+            prefs[SAVED_DEVICES_KEY] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun setDefaultDevice(deviceId: String) {
+        context.rokuDataStore.edit { prefs ->
+            val updated = readDevices(prefs).map { device ->
+                device.copy(isDefault = device.id == deviceId)
+            }
+            prefs[SAVED_DEVICES_KEY] = json.encodeToString(updated)
+            prefs[LAST_ACTIVE_ID_KEY] = deviceId
         }
     }
 
     suspend fun removeDevice(deviceId: String) {
         context.rokuDataStore.edit { prefs ->
-            val current = prefs[SAVED_DEVICES_KEY]
-                ?.let { raw -> runCatching { json.decodeFromString<List<RokuDevice>>(raw) }.getOrNull() }
-                ?: emptyList()
-            val updated = current.filterNot { it.id == deviceId }
-            prefs[SAVED_DEVICES_KEY] = json.encodeToString(updated)
+            val current = readDevices(prefs)
+            val removed = current.firstOrNull { it.id == deviceId }
+            val remaining = current.filterNot { it.id == deviceId }
+            val promoted = if (removed?.isDefault == true && remaining.isNotEmpty()) {
+                remaining.mapIndexed { idx, device ->
+                    if (idx == 0) device.copy(isDefault = true) else device
+                }
+            } else {
+                remaining
+            }
+            prefs[SAVED_DEVICES_KEY] = json.encodeToString(promoted)
             if (prefs[LAST_ACTIVE_ID_KEY] == deviceId) {
-                if (updated.isNotEmpty()) {
-                    prefs[LAST_ACTIVE_ID_KEY] = updated.first().id
+                if (promoted.isNotEmpty()) {
+                    prefs[LAST_ACTIVE_ID_KEY] = promoted.first().id
                 } else {
                     prefs.remove(LAST_ACTIVE_ID_KEY)
                 }
             }
+        }
+    }
+
+    suspend fun updatePreferences(preferences: RemotePreferences) {
+        context.rokuDataStore.edit { prefs ->
+            prefs[REMOTE_PREFS_KEY] = json.encodeToString(preferences)
         }
     }
 
@@ -702,9 +762,15 @@ class DevicePreferencesRepository(
         }
     }
 
+    private fun readDevices(prefs: Preferences): List<RokuDevice> =
+        prefs[SAVED_DEVICES_KEY]
+            ?.let { raw -> runCatching { json.decodeFromString<List<RokuDevice>>(raw) }.getOrNull() }
+            ?: emptyList()
+
     companion object {
         private val SAVED_DEVICES_KEY = stringPreferencesKey("saved_devices_json")
         private val LAST_ACTIVE_ID_KEY = stringPreferencesKey("last_active_device_id")
+        private val REMOTE_PREFS_KEY = stringPreferencesKey("remote_preferences_json")
     }
 }
 `,
