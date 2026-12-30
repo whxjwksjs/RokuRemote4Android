@@ -46,6 +46,73 @@ include(":app")
 `,
   },
   {
+    path: 'gradle.properties',
+    group: 'Gradle & Root',
+    language: 'proguard',
+    description: 'Gradle JVM memory, AndroidX, non-transitive R class, and Kotlin style flags required for CI and Android Studio.',
+    content: `# Project-wide Gradle settings for RokuCompose
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.nonTransitiveRClass=true
+kotlin.code.style=official
+`,
+  },
+  {
+    path: '.github/workflows/build-android.yml',
+    group: 'Gradle & Root',
+    language: 'yaml',
+    description: 'GitHub Actions CI workflow that builds an installable debug APK with JDK 17, Android SDK 35, and Gradle 8.9.',
+    content: `name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 35 platform & build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RokuCompose-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+`,
+  },
+  {
     path: 'gradle/libs.versions.toml',
     group: 'Gradle & Root',
     language: 'toml',
@@ -306,18 +373,27 @@ Enable local network control on the Roku TV or streaming player:
 2. Set **Network access** to **Enabled** (or **Permissive** on older Roku OS builds).
 3. Ensure your Android phone and Roku device are connected to the same Wi-Fi subnet.
 
+## Building an APK on GitHub Actions
+No Android Studio required — this project includes \`.github/workflows/build-android.yml\` and \`gradle.properties\` so GitHub can compile an installable debug APK automatically:
+1. Extract \`RokuCompose-Android.zip\` and upload the **contents inside** the \`RokuCompose/\` folder to the root of your GitHub repository (make sure \`.github/workflows/build-android.yml\` sits at the repo root, not inside a subfolder).
+2. Open your repository's **Actions** tab. Pushing to \`main\` or \`master\` starts **Build Android APK** automatically, or select it and click **Run workflow**.
+3. When the job completes, scroll to **Artifacts** and download **RokuCompose-debug-apk**.
+4. Unzip the download on your Android phone and install \`app-debug.apk\` (no signing secrets required).
+
 ## Opening in Android Studio
 1. Extract this archive and open the root \`RokuCompose\` folder in Android Studio Ladybug (2024.2+) or newer.
-2. Let Gradle sync the version catalog (\`gradle/libs.versions.toml\`).
+2. Let Gradle sync the version catalog (\`gradle/libs.versions.toml\`) and \`gradle.properties\`.
 3. Run on a physical Android device (API 26+) connected to your home Wi-Fi for real SSDP discovery (\`239.255.255.250:1900\`).
 
 ## Project Architecture
-- \`data/model/RokuModels.kt\` — Device, App, Input, Error, and UI state models.
+- \`data/model/RokuModels.kt\` — Device, Linked Roku TV, App, Input, Error, and UI state models.
 - \`data/network/SsdpDiscoveryService.kt\` — Acquires \`WifiManager.MulticastLock\`, transmits \`M-SEARCH\` (\`ST: roku:ecp\`), parses \`LOCATION\` headers, fetches \`/query/device-info\`, and provides \`NsdManager\` fallback.
 - \`data/network/RokuEcpClient.kt\` — Ktor CIO client enforcing RFC1918 private LAN IPs (\`10.x.x.x\`, \`172.16-31.x.x\`, \`192.168.x.x\`), XML parsing via \`XmlPullParser\`, \`keypress\`, \`keydown\`, \`keyup\`, \`Lit_\` text encoding, and channel launching.
-- \`data/storage/DevicePreferencesRepository.kt\` — Persists saved devices and last connected device ID with Jetpack DataStore.
-- \`ui/viewmodel/RokuRemoteViewModel.kt\` — Full MVVM state orchestration, press-and-hold repeat coroutine jobs, Wi-Fi connectivity callbacks, debounced SSDP scanning, and error/retry recovery.
-- \`ui/screens/\` & \`ui/components/\` — Dark-mode Material 3 remote, D-Pad with repeat hold, swipe touchpad, real-time keyboard modal, TV input switcher, device discovery sheet, and searchable channel grid.
+- \`data/network/HybridTvRouter.kt\` — Optional Linked Roku TV routing so a Roku stick/player sends Power, Volume, Mute, and HDMI Input commands to its paired Roku TV.
+- \`data/diagnostics/DiagnosticsLogger.kt\` — In-memory troubleshooting log buffer with severity filtering and export helpers.
+- \`data/storage/DevicePreferencesRepository.kt\` — Persists saved devices, linked TVs, and last connected device ID with Jetpack DataStore.
+- \`ui/viewmodel/RokuRemoteViewModel.kt\` — Full MVVM state orchestration, press-and-hold repeat coroutine jobs, Wi-Fi connectivity callbacks, auto-reconnect, debounced SSDP scanning, and error/retry recovery.
+- \`ui/screens/\` & \`ui/components/\` — Dark-mode Material 3 remote, D-Pad with repeat hold, swipe touchpad, real-time keyboard modal, TV input switcher, Linked Roku TV sheet, device discovery sheet, diagnostics sheet, and searchable channel grid.
 `,
   },
 ];

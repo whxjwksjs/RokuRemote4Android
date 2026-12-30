@@ -87,7 +87,7 @@ export interface EcpLogEntry {
 export interface ProjectFile {
   path: string;
   group: 'Gradle & Root' | 'Manifest & Resources' | 'Data & Network' | 'ViewModel & Theme' | 'Compose UI';
-  language: 'kotlin' | 'xml' | 'gradle' | 'toml' | 'markdown' | 'proguard';
+  language: 'kotlin' | 'xml' | 'gradle' | 'toml' | 'markdown' | 'proguard' | 'yaml';
   description: string;
   content: string;
 }

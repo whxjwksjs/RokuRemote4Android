@@ -19,6 +19,7 @@ const GROUPS: ProjectFile['group'][] = [
 
 function displayFileName(path: string): string {
   if (path === 'app/build.gradle.kts') return 'app/build.gradle.kts';
+  if (path === '.github/workflows/build-android.yml') return 'build-android.yml';
   const parts = path.split('/');
   return parts[parts.length - 1] ?? path;
 }
@@ -31,9 +32,25 @@ function highlightLine(line: string, language: ProjectFile['language']): React.R
     trimmed.startsWith('*') ||
     trimmed.startsWith('<!--') ||
     (language === 'toml' && trimmed.startsWith('#')) ||
-    (language === 'proguard' && trimmed.startsWith('#'))
+    (language === 'proguard' && trimmed.startsWith('#')) ||
+    (language === 'yaml' && trimmed.startsWith('#'))
   ) {
     return <span className="text-[#64748B]">{line}</span>;
+  }
+
+  if (language === 'yaml') {
+    const match = /^(\s*-?\s*)([A-Za-z0-9_.-]+)(:)(.*)$/.exec(line);
+    if (match) {
+      return (
+        <>
+          <span>{match[1]}</span>
+          <span className="text-[#C4B5FD]">{match[2]}</span>
+          <span className="text-[#94A3B8]">{match[3]}</span>
+          <span className="text-[#86EFAC]">{match[4]}</span>
+        </>
+      );
+    }
+    return line;
   }
 
   if (language === 'xml') {
