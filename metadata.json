@@ -1,0 +1,6 @@
+{
+  "name": "RokuCompose",
+  "description": "Native Android Kotlin & Jetpack Compose Roku Wi-Fi remote project studio with an interactive dark-mode ECP remote simulator and downloadable Android Studio source code.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
